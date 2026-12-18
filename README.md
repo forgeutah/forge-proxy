@@ -384,6 +384,7 @@ curl https://auth.forgeutah.tech/readyz
 | `SSH_CA_KEY_PATH` | required when SSH is enabled | Ed25519 CA key used to sign short-TTL certificates for the outbound leg. Generated on first start. Its public half goes in each upstream's `TrustedUserCAKeys`. |
 | `SSH_KNOWN_HOSTS_PATH` | required when SSH is enabled | OpenSSH `known_hosts` used to verify upstream host keys. Missing or unreadable is a **startup failure** — without it the outbound leg would be trust-on-first-use. |
 | `SSH_LISTEN_ADDR` | optional | Bind address for the SSH listeners. Defaults to `0.0.0.0`. |
+| `SSH_SERVICE_TOKENS` | optional | Enables the [SSH service API](#ssh-service-api-apps-that-run-their-own-ssh-server). `;`-separated `name=token` entries, one per app. Each token must be at least 32 characters and unique. Independent of `SSH_UPSTREAMS`. |
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | optional (Litestream backup only) | The write-only R2 credential. Consumed by the Litestream sidecar's `litestream.yml`, not by the proxy binary. Omit entirely if you're not running Litestream. See [off-host backup](#off-host-backup-optional-litestream--cloudflare-r2). |
 
 ---
@@ -698,6 +699,60 @@ after the first deploy:
 6. Open a terminal in VSCode, resize the pane, and confirm the shell
    reflows.
 7. Disconnect and confirm `ssh_session_closed` logs.
+
+### SSH service API: apps that run their own SSH server
+
+Some Forge apps are SSH servers themselves (forge-bbs is the first). They do
+not sit behind the bastion above. Members connect to the app directly, and
+the app uses the proxy as its identity provider through two endpoints on the
+auth host:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /internal/ssh/identity?fingerprint=SHA256:…` | Who owns this key? `200` with the member, or `404 {"error":"unknown_key"}`. |
+| `POST /internal/ssh/enroll` with `{"public_key":"ssh-ed25519 AAAA…"}` | Start linking a new key. `201` with `enroll_url`, `fingerprint` and `expires_in`, or `409 {"error":"already_registered"}`. |
+
+Both require `Authorization: Bearer <token>`, where the token is one of the
+`SSH_SERVICE_TOKENS` entries:
+
+```sh
+SSH_SERVICE_TOKENS=bbs=$(openssl rand -hex 32)
+```
+
+The flow, from the member's side:
+
+1. They SSH to the app with a key the proxy has never seen.
+2. The app calls `enroll` and shows them the `enroll_url`. It is the same
+   one-time, ten-minute link the bastion prints, served by the same pages.
+3. They open it, check the fingerprint, and sign in with Slack. The key is
+   now bound to their account.
+4. The app, which has been polling `identity`, gets a `200` and lets them in.
+   Every later connection is one `identity` call.
+
+A successful `identity` response carries the same facts as the `X-Forge-*`
+headers:
+
+```json
+{"user_id":42,"email":"alice@example.com","name":"Alice","avatar_url":"https://…",
+ "slack_user_id":"U0R7G…","slack_team_id":"T0R7G…","roles":["admin"]}
+```
+
+What an app must do, and what the proxy does not do for it:
+
+- **Verify key possession.** The proxy only reports what `ssh_keys` says
+  about a fingerprint. The app must have completed SSH public-key
+  authentication for that exact key before asking, and must send `enroll`
+  the key the client proved it holds, never one it was merely told about.
+- **Look up on every connection, and do not cache across them.** That is
+  what makes `ssh-remove-key` (below) take effect on the app's next
+  connection.
+- **Keep the token off the member's side.** It goes in the app's env file
+  and travels only between the app and the proxy. Prefer calling the proxy
+  over the tailnet, with the `Host` header set to the auth host.
+
+Keys enrolled through an app land in the same `ssh_keys` table as keys
+enrolled through the bastion, so a key linked for forge-bbs also
+authenticates to any bastion port the member's roles allow, and the reverse.
 
 ### Off-boarding a user (SSH)
 

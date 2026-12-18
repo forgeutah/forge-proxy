@@ -39,7 +39,7 @@ func setEnv(t *testing.T, env map[string]string) (*Config, error) {
 		"DB_PATH", "PROXY_SECRET", "UPSTREAMS",
 		"SESSION_LIFETIME", "SESSION_IDLE_TIMEOUT", "DEFAULT_LANDING_URL",
 		"SSH_UPSTREAMS", "SSH_HOST_KEY_PATH", "SSH_CA_KEY_PATH",
-		"SSH_KNOWN_HOSTS_PATH", "SSH_LISTEN_ADDR",
+		"SSH_KNOWN_HOSTS_PATH", "SSH_LISTEN_ADDR", "SSH_SERVICE_TOKENS",
 	}
 	for _, k := range all {
 		if v, ok := env[k]; ok {
@@ -544,5 +544,57 @@ func TestLoad_SSHUpstreams_RangeErrors(t *testing.T) {
 				t.Errorf("error %q does not contain %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestLoad_SSHServiceTokens covers the service-token grammar: it is optional,
+// independent of SSH_UPSTREAMS, and strict about token strength and reuse.
+func TestLoad_SSHServiceTokens(t *testing.T) {
+	const tokA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const tokB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	cfg, err := setEnv(t, validEnv(t))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SSHServiceTokens != nil {
+		t.Errorf("SSHServiceTokens = %v, want nil when unset", cfg.SSHServiceTokens)
+	}
+
+	// Works with the SSH proxy off: an app that runs its own SSH server
+	// does not need the bastion.
+	env := validEnv(t)
+	env["SSH_SERVICE_TOKENS"] = " bbs=" + tokA + " ; forum-ssh=" + tokB + ";"
+	cfg, err = setEnv(t, env)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.SSHServiceTokens) != 2 || cfg.SSHServiceTokens["bbs"] != tokA || cfg.SSHServiceTokens["forum-ssh"] != tokB {
+		t.Errorf("SSHServiceTokens = %v", cfg.SSHServiceTokens)
+	}
+	if len(cfg.SSHUpstreams) != 0 {
+		t.Errorf("SSH proxy should stay off, got %v", cfg.SSHUpstreams)
+	}
+
+	bad := map[string]string{
+		"short token":     "bbs=tooshort",
+		"no equals":       "bbs",
+		"empty name":      "=" + tokA,
+		"bad name":        "BBS App=" + tokA,
+		"duplicate name":  "bbs=" + tokA + ";bbs=" + tokB,
+		"shared token":    "bbs=" + tokA + ";other=" + tokA,
+		"only separators": ";;",
+	}
+	for name, raw := range bad {
+		env := validEnv(t)
+		env["SSH_SERVICE_TOKENS"] = raw
+		_, err := setEnv(t, env)
+		if err == nil {
+			t.Errorf("%s: expected an error for %q", name, raw)
+			continue
+		}
+		if strings.Contains(err.Error(), tokA) || strings.Contains(err.Error(), tokB) {
+			t.Errorf("%s: error message leaks a token: %v", name, err)
+		}
 	}
 }

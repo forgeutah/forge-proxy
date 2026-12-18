@@ -275,7 +275,7 @@ code { background: #f3f3f3; padding: 0.1em 0.3em; border-radius: 3px; word-break
 <p><code>%[1]s</code></p>
 <p>Verify the fingerprint matches the output of <code>ssh-keygen -lf ~/.ssh/id_ed25519.pub</code> on your laptop, then sign in:</p>
 <p><a class="btn" href="%[2]s">Sign in with Slack</a></p>
-<p>After sign-in, the key will be bound to your account and you can retry the SSH command.</p>
+<p>After sign-in, the key will be bound to your account. Only continue if you started this from your own terminal: whoever holds this key will be able to sign in as you.</p>
 </body>
 </html>
 `
@@ -334,7 +334,7 @@ code { background: #f3f3f3; padding: 0.1em 0.3em; border-radius: 3px; word-break
 <h1>Key registered</h1>
 <p>This fingerprint is now bound to your account:</p>
 <p><code>%[1]s</code></p>
-<p>Retry your SSH command — subsequent connections will authenticate automatically.</p>
+<p>Go back to your terminal. If it is waiting on this link it will carry on by itself; otherwise retry your SSH command. Later connections authenticate automatically.</p>
 </body>
 </html>
 `

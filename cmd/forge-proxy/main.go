@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +34,7 @@ import (
 	"github.com/forgeutah/forge-proxy/internal/sshenroll"
 	"github.com/forgeutah/forge-proxy/internal/sshkey"
 	"github.com/forgeutah/forge-proxy/internal/sshproxy"
+	"github.com/forgeutah/forge-proxy/internal/sshservice"
 	"github.com/forgeutah/forge-proxy/internal/user"
 	"github.com/forgeutah/forge-proxy/internal/web"
 )
@@ -344,6 +346,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// Service API (optional): apps that run their own SSH server ask the
+	// proxy who a key belongs to and start enrollment for new keys. It
+	// needs the enrollment pages even when the SSH proxy itself is off.
+	sshEnrollH = mountSSHServiceAPI(cfg, authMux, sshKeys, users, sessions, sshEnrollH)
 	if sshEnrollH != nil {
 		// Enrollment runs on the auth host because it completes through the
 		// existing Slack OIDC flow.
@@ -542,6 +548,34 @@ func buildSSHSubsystem(
 	}, keys, users, enrollH, forwarder, slog.Default())
 
 	return srv, enrollH, nil
+}
+
+// mountSSHServiceAPI mounts the /internal/ssh routes when SSH_SERVICE_TOKENS
+// is set, and returns the enrollment handlers the caller must mount: the ones
+// passed in, or a fresh set when the SSH proxy is off and none exist yet.
+// With no service tokens it mounts nothing and returns enrollH unchanged.
+func mountSSHServiceAPI(
+	cfg *config.Config,
+	mux *http.ServeMux,
+	keys *sshkey.Store,
+	users *user.Store,
+	sessions *session.Store,
+	enrollH *sshenroll.Handlers,
+) *sshenroll.Handlers {
+	if len(cfg.SSHServiceTokens) == 0 {
+		return enrollH
+	}
+	if enrollH == nil {
+		enrollH = sshenroll.New(sshenroll.NewStore(nil), sessions, users, keys, cfg.AuthHost)
+	}
+	sshservice.New(cfg.SSHServiceTokens, keys, users, enrollH).Mount(mux)
+	names := make([]string, 0, len(cfg.SSHServiceTokens))
+	for name := range cfg.SSHServiceTokens {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	slog.Info("ssh_service_api_enabled", "services", strings.Join(names, ","))
+	return enrollH
 }
 
 func setupLogging(logLevel string) {
