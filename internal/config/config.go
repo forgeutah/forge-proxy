@@ -75,6 +75,12 @@ type Config struct {
 	// a specific NIC.
 	SSHListenAddr string
 
+	// SSHServiceTokens are the bearer tokens of Forge apps that run their
+	// own SSH server and ask the proxy who a public key belongs to
+	// (forge-bbs is the first). Keyed by service name, which only appears
+	// in logs. Empty disables the /internal/ssh API entirely.
+	SSHServiceTokens map[string]string
+
 	LogLevel string
 }
 
@@ -246,10 +252,68 @@ func Load() (*Config, error) {
 		}
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("SSH_SERVICE_TOKENS")); raw != "" {
+		m, err := parseSSHServiceTokens(raw)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("SSH_SERVICE_TOKENS: %v", err))
+		} else {
+			cfg.SSHServiceTokens = m
+		}
+	}
+
 	if len(errs) > 0 {
 		return nil, errors.New("invalid configuration: " + strings.Join(errs, "; "))
 	}
 	return cfg, nil
+}
+
+// minServiceTokenLen matches the PROXY_SECRET floor: a service token is the
+// only thing standing between the internet and the key-lookup API.
+const minServiceTokenLen = 32
+
+// serviceNameRe constrains service names to something safe to put in a log
+// line and an env file.
+var serviceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+// parseSSHServiceTokens parses "name=token;name=token" into a map keyed by
+// service name. Tokens must be at least minServiceTokenLen characters and
+// unique: two services sharing a token could not be told apart in logs or
+// revoked separately. Error messages never include a token.
+func parseSSHServiceTokens(raw string) (map[string]string, error) {
+	m := make(map[string]string)
+	seen := make(map[string]string)
+	for entry := range strings.SplitSeq(raw, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		name, token, ok := strings.Cut(entry, "=")
+		name, token = strings.TrimSpace(name), strings.TrimSpace(token)
+		if !ok || name == "" {
+			return nil, errors.New("each entry must be name=token")
+		}
+		if !serviceNameRe.MatchString(name) {
+			return nil, fmt.Errorf("invalid service name %q (must match %s)", name, serviceNameRe.String())
+		}
+		if len(token) < minServiceTokenLen {
+			return nil, fmt.Errorf("token for %q must be at least %d characters (got %d); use `openssl rand -hex 32`", name, minServiceTokenLen, len(token))
+		}
+		if strings.ContainsAny(token, " \t") {
+			return nil, fmt.Errorf("token for %q contains whitespace", name)
+		}
+		if _, dup := m[name]; dup {
+			return nil, fmt.Errorf("duplicate service name %q", name)
+		}
+		if other, dup := seen[token]; dup {
+			return nil, fmt.Errorf("services %q and %q share a token; give each its own", other, name)
+		}
+		m[name] = token
+		seen[token] = name
+	}
+	if len(m) == 0 {
+		return nil, errors.New("no entries")
+	}
+	return m, nil
 }
 
 // parseUpstreams parses "host=url|role1,role2;host=url" into a map keyed by
