@@ -3,8 +3,6 @@ package sshenroll
 import (
 	"context"
 	"errors"
-	"fmt"
-	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -70,7 +68,7 @@ func (h *Handlers) Mount(mux *http.ServeMux) {
 	mux.Handle("GET /ssh/enroll/{token}", http.HandlerFunc(h.HandleStart))
 }
 
-// HandleStart (GET /ssh/enroll/<token>) renders an inline HTML page showing
+// HandleStart (GET /ssh/enroll/<token>) renders the enrollment card showing
 // the offered fingerprint and a "Sign in with Slack" button that links to
 // the existing /auth/login flow with return_to set to the /complete URL.
 //
@@ -96,13 +94,7 @@ func (h *Handlers) HandleStart(w http.ResponseWriter, r *http.Request) {
 	returnTo := h.completeURL(token)
 	loginURL := "/auth/login?return_to=" + url.QueryEscape(returnTo)
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	body := fmt.Sprintf(enrollStartPage,
-		html.EscapeString(enroll.Fingerprint),
-		html.EscapeString(loginURL),
-	)
-	_, _ = w.Write([]byte(body))
+	writePage(w, http.StatusOK, startPage(enroll.Fingerprint, loginURL))
 }
 
 // HandleComplete (GET /ssh/enroll/<token>/complete) is the post-OIDC
@@ -214,22 +206,15 @@ func (h *Handlers) Mint(fingerprint, keyType string, publicKey []byte) (string, 
 }
 
 func (h *Handlers) writeInvalidLink(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write([]byte(enrollInvalidPage))
+	writePage(w, http.StatusNotFound, invalidLinkPage())
 }
 
 func (h *Handlers) writeKeyTaken(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusConflict)
-	_, _ = w.Write([]byte(enrollKeyTakenPage))
+	writePage(w, http.StatusConflict, keyTakenPage())
 }
 
 func (h *Handlers) writeSuccess(w http.ResponseWriter, _ *http.Request, fingerprint string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	body := fmt.Sprintf(enrollSuccessPage, html.EscapeString(fingerprint))
-	_, _ = w.Write([]byte(body))
+	writePage(w, http.StatusOK, successPage(fingerprint))
 }
 
 // shortUserAgent collapses the User-Agent header to a short identifier
@@ -252,89 +237,3 @@ func errString(err error) string {
 	}
 	return err.Error()
 }
-
-// enrollStartPage is the first-page template. Format args:
-//
-//	%[1]s — escaped fingerprint
-//	%[2]s — escaped login URL with return_to set
-const enrollStartPage = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Register SSH key — Forge Utah</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem; color: #1a1a1a; }
-code { background: #f3f3f3; padding: 0.1em 0.3em; border-radius: 3px; word-break: break-all; }
-.btn { display: inline-block; background: #4a154b; color: #fff; padding: 0.5em 1em; border-radius: 4px; text-decoration: none; }
-.btn:hover { background: #611f64; }
-</style>
-</head>
-<body>
-<h1>Register your SSH key</h1>
-<p>You're about to register this public key fingerprint to your Forge Utah Slack identity:</p>
-<p><code>%[1]s</code></p>
-<p>Verify the fingerprint matches the output of <code>ssh-keygen -lf ~/.ssh/id_ed25519.pub</code> on your laptop, then sign in:</p>
-<p><a class="btn" href="%[2]s">Sign in with Slack</a></p>
-<p>After sign-in, the key will be bound to your account. Only continue if you started this from your own terminal: whoever holds this key will be able to sign in as you.</p>
-</body>
-</html>
-`
-
-// enrollInvalidPage is the unknown/expired-token landing.
-const enrollInvalidPage = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Invalid enrollment link — Forge Utah</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem; color: #1a1a1a; }
-code { background: #f3f3f3; padding: 0.1em 0.3em; border-radius: 3px; }
-</style>
-</head>
-<body>
-<h1>Invalid enrollment link</h1>
-<p>This enrollment URL is no longer valid. It may have expired, already been used, or never existed.</p>
-<p>Re-run your <code>ssh</code> command to get a fresh URL.</p>
-</body>
-</html>
-`
-
-// enrollKeyTakenPage is the "this fingerprint already belongs to a different
-// user" landing. Deliberately does not reveal who owns it.
-const enrollKeyTakenPage = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Key already registered — Forge Utah</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem; color: #1a1a1a; }
-</style>
-</head>
-<body>
-<h1>Key already registered</h1>
-<p>This SSH public key is registered to another Forge Utah user. If you didn't expect this, contact an administrator.</p>
-</body>
-</html>
-`
-
-// enrollSuccessPage. Format args:
-//
-//	%[1]s — escaped fingerprint
-const enrollSuccessPage = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Key registered — Forge Utah</title>
-<style>
-body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem; color: #1a1a1a; }
-code { background: #f3f3f3; padding: 0.1em 0.3em; border-radius: 3px; word-break: break-all; }
-</style>
-</head>
-<body>
-<h1>Key registered</h1>
-<p>This fingerprint is now bound to your account:</p>
-<p><code>%[1]s</code></p>
-<p>Go back to your terminal. If it is waiting on this link it will carry on by itself; otherwise retry your SSH command. Later connections authenticate automatically.</p>
-</body>
-</html>
-`

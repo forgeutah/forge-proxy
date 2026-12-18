@@ -801,3 +801,80 @@ body {
   .va-card { padding: 22px; }
   .vb-body { padding: 16px 16px 18px; }
 }
+
+/* ============================================================
+   Server-rendered pages (SSH key enrollment)
+
+   internal/sshenroll renders the card as plain HTML with no script
+   and no style attributes, so its Content-Security-Policy can stay
+   strict. These rules cover what the React components do inline.
+   ============================================================ */
+
+.va-card .card-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px;
+}
+.va-card .logo-row svg.forge-mark {
+  display: block; flex-shrink: 0;
+  width: 32px; height: auto;
+  filter: drop-shadow(0 0 10px rgba(192,64,88,0.5));
+}
+.va-card h1.card-title { margin-top: 8px; }
+.va-card .lede code {
+  color: var(--term-cyan);
+  background: transparent;
+  font-family: var(--font-mono);
+}
+.va-card .card-stack {
+  display: flex; flex-direction: column; gap: 16px;
+}
+.va-card .card-note {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-dim);
+  margin: 0;
+  text-align: center;
+}
+
+.auth-topbar .meta .sep { color: var(--fg-disabled); }
+
+.pill { white-space: nowrap; }
+.pill .pill-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 6px currentColor;
+}
+.pill.idle .pill-dot {
+  background: var(--term-green);
+  box-shadow: 0 0 6px var(--term-green);
+}
+
+/* the Slack button as a link */
+a.slack-btn {
+  box-sizing: border-box;
+  text-decoration: none;
+}
+
+/* key fingerprint, styled after .dest-row but stacked so it can wrap */
+.fp-block {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.fp-block .lbl {
+  color: var(--fg-dim);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  font-weight: 600;
+}
+.fp-block .fp {
+  color: var(--term-cyan);
+  font-weight: 600;
+  line-height: 1.5;
+  word-break: break-all;
+}
