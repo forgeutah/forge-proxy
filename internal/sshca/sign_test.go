@@ -162,3 +162,37 @@ func TestMint_NilCAReturnsError(t *testing.T) {
 		t.Errorf("Mint nil-CA err = %v, want non-empty / ErrInvalidCA", err)
 	}
 }
+
+// TestMintWithExtensions_CarriesTheFingerprint proves the extra extension
+// is inside the signed certificate, beside permit-pty.
+func TestMintWithExtensions_CarriesTheFingerprint(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := MintWithExtensions(context.Background(), ca, "member@example.com",
+		map[string]string{FingerprintExtension: "SHA256:abc"}, time.Minute, nil)
+	if err != nil {
+		t.Fatalf("MintWithExtensions: %v", err)
+	}
+	cert, ok := signer.PublicKey().(*ssh.Certificate)
+	if !ok {
+		t.Fatalf("public key is %T, want a certificate", signer.PublicKey())
+	}
+	if got := cert.Extensions[FingerprintExtension]; got != "SHA256:abc" {
+		t.Errorf("fingerprint extension = %q", got)
+	}
+	if _, ok := cert.Extensions["permit-pty"]; !ok {
+		t.Error("permit-pty extension missing")
+	}
+	checker := &ssh.CertChecker{IsUserAuthority: func(k ssh.PublicKey) bool {
+		return string(k.Marshal()) == string(ca.PublicKey().Marshal())
+	}}
+	if err := checker.CheckCert("member@example.com", cert); err != nil {
+		t.Errorf("certificate does not verify against the CA: %v", err)
+	}
+}

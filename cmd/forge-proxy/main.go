@@ -540,6 +540,8 @@ func buildSSHSubsystem(
 			Port:         up.Port,
 			Target:       up.Target,
 			AllowedRoles: up.AllowedRoles,
+			AnyMember:    up.AnyMember,
+			Reconnect:    up.Reconnect,
 		}
 	}
 

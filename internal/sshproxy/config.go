@@ -13,6 +13,16 @@ type Upstream struct {
 	Port         int
 	Target       *url.URL
 	AllowedRoles []string
+
+	// AnyMember admits every signed-in member, whatever their roles.
+	// AllowedRoles is then empty and not consulted.
+	AnyMember bool
+
+	// Reconnect keeps a member's interactive session open when the
+	// upstream connection drops, and starts it again on a new connection
+	// once the upstream is back. For an upstream that is an application
+	// (forge-bbs), not a shell: see resume.go.
+	Reconnect bool
 }
 
 // Config is the wiring the SSH server takes at construction. Every field is
