@@ -33,11 +33,14 @@ covers only what is different on Fly.
 
 ```sh
 fly auth login
-fly apps create forge-proxy --org forge-utah
+fly apps create forgeutah-proxy --org forge-utah
 fly volumes create forge_proxy_data --region sjc --size 1 --yes
 fly ips allocate-v4 --yes                  # dedicated IPv4, billed monthly
 fly ips allocate-v6
 ```
+
+The app is named `forgeutah-proxy` because `forge-proxy` was already taken
+on Fly; app names are unique across all of Fly.
 
 Raw TCP on the SSH ports needs the **dedicated** IPv4. A shared one will not
 carry it.
@@ -134,7 +137,7 @@ members stay signed in across the move.
    fly ssh sftp put host_ed25519_key /data/import/host_ed25519_key   # if you have it
    fly ssh sftp put ca_ed25519_key /data/import/ca_ed25519_key       # if you have it
    fly ssh sftp put known_hosts /data/import/known_hosts             # if you have it
-   fly apps restart forge-proxy
+   fly apps restart forgeutah-proxy
    fly logs                                # "fly-entrypoint: importing forge.db"
    ```
 
@@ -168,7 +171,7 @@ tailnet. Use the host and port exactly as they appear in `SSH_UPSTREAMS`:
 
 ```sh
 fly ssh console -C 'sh -c "ssh-keyscan -p 22 deuce >> /data/ssh/known_hosts"'
-fly apps restart forge-proxy
+fly apps restart forgeutah-proxy
 ```
 
 Check the fingerprint against the upstream's own

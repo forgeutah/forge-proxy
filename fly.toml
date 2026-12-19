@@ -6,7 +6,7 @@
 # and its host key is the one members see. The machine joins the tailnet
 # (deploy/fly-entrypoint.sh) to reach the upstream apps.
 
-app = "forge-proxy"
+app = "forgeutah-proxy"
 primary_region = "sjc"
 
 # The binary drains for up to 30s after SIGTERM.
