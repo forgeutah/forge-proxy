@@ -4,7 +4,9 @@ forge-proxy runs as one Fly machine with one volume. Fly's proxy terminates
 TLS for the web side (`auth.forgeut.dev` and every app host) and passes the
 SSH ports through as raw TCP, so forge-proxy is the SSH endpoint and its
 host key is the one members see. The machine joins the tailnet as
-`tag:forge-proxy` to reach the upstream apps.
+`tag:iap` to reach the upstream apps. (The README calls this tag
+`tag:forge-proxy`; in the Forge Utah tailnet it is `tag:iap`, and the apps
+are `tag:iap-client`.)
 
 The files: `fly.toml` and `Dockerfile.fly` at the top of the repo, and
 `deploy/fly-entrypoint.sh`. The rest of the README still applies; this page
@@ -16,7 +18,7 @@ covers only what is different on Fly.
   (`/etc/forge-proxy.env`), copied to your machine as `forge-proxy.env`.
   Delete the copy when you are done: it holds the Slack client secret and
   the proxy secret.
-- **A Tailscale auth key** for `tag:forge-proxy`, made from the OAuth client
+- **A Tailscale auth key** for `tag:iap`, made from the OAuth client
   the VM already uses (README, "Tailscale on the VM"). Use the client secret
   with these parameters, or the node disappears from the tailnet whenever
   the machine restarts:
@@ -25,7 +27,7 @@ covers only what is different on Fly.
   tskey-client-...?ephemeral=false&preauthorized=true
   ```
 
-- **Tailnet ACLs** that let `tag:forge-proxy` reach each upstream on its web
+- **Tailnet ACLs** that let `tag:iap` reach each upstream on its web
   port and, for the SSH proxy, on its SSH port.
 - **Cloudflare DNS** access for `forgeut.dev`.
 
@@ -204,7 +206,7 @@ For an app that speaks SSH itself and has no public port of its own
 (forge-bbs on an exe.dev VM). README, "Applications behind the bastion",
 has what the app must do; this is the proxy's side.
 
-1. Put the app on the tailnet and allow `tag:forge-proxy` to reach its SSH
+1. Put the app on the tailnet and allow `tag:iap` to reach its SSH
    port.
 2. Add its entry to `SSH_UPSTREAMS`, keeping what is already there:
 
