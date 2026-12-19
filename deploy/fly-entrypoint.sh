@@ -23,13 +23,21 @@ if [ -d "$DATA/import" ]; then
     if [ -f "$DATA/import/$f" ]; then
       echo "fly-entrypoint: importing ssh/$f"
       mv "$DATA/import/$f" "$DATA/ssh/$f"
+      # A .pub beside it belongs to the key this one replaces.
+      rm -f "$DATA/ssh/$f.pub"
     fi
   done
   rmdir "$DATA/import" 2>/dev/null || echo "fly-entrypoint: /data/import has files that were not imported"
 fi
 [ -f "$DATA/forge.db" ] && chmod 600 "$DATA/forge.db"
 for f in host_ed25519_key ca_ed25519_key; do
-  [ -f "$DATA/ssh/$f" ] && chmod 600 "$DATA/ssh/$f"
+  [ -f "$DATA/ssh/$f" ] || continue
+  chmod 600 "$DATA/ssh/$f"
+  # Keep the .pub in step with the private key: operators read the CA's
+  # public half from it.
+  if pub=$(ssh-keygen -y -f "$DATA/ssh/$f" 2>/dev/null); then
+    [ "$(cat "$DATA/ssh/$f.pub" 2>/dev/null)" = "$pub" ] || echo "$pub" > "$DATA/ssh/$f.pub"
+  fi
 done
 
 # The proxy refuses to start without a known_hosts file. An empty one is

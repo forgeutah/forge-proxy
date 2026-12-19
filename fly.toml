@@ -64,17 +64,208 @@ kill_timeout = "35s"
       Host = "auth.forgeut.dev"
 
 # SSH: one [[services]] block per port in SSH_UPSTREAMS, same port outside
-# and inside. proxy_proto goes with SSH_PROXY_PROTOCOL above: with one and
-# not the other, no one can connect.
+# and inside, because the proxy picks the upstream by the port it was
+# reached on. The live value is the range 2222-2241 (one container sshd per
+# port on deuce). proxy_proto goes with SSH_PROXY_PROTOCOL above: with one
+# and not the other, no one can connect.
 [[services]]
   protocol = "tcp"
   internal_port = 2222
   auto_stop_machines = "off"
   auto_start_machines = true
   min_machines_running = 1
-
   [[services.ports]]
     port = 2222
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2223
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2223
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2224
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2224
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2225
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2225
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2226
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2226
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2227
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2227
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2228
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2228
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2229
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2229
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2230
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2230
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2231
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2231
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2232
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2232
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2233
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2233
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2234
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2234
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2235
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2235
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2236
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2236
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2237
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2237
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2238
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2238
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2239
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2239
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2240
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2240
+    handlers = ["proxy_proto"]
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 2241
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 2241
     handlers = ["proxy_proto"]
 
 [[restart]]

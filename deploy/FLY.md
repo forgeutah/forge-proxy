@@ -58,12 +58,12 @@ If `SSH_UPSTREAMS` is not in the VM's file, add it now (README, "SSH
 proxy"), for example:
 
 ```sh
-fly secrets set --stage 'SSH_UPSTREAMS=2222=deuce:22|ai-dev'
+fly secrets set --stage 'SSH_UPSTREAMS=2222-2241=deuce|ai-dev'
 ```
 
 Every port in `SSH_UPSTREAMS` needs its own `[[services]]` block in
 `fly.toml`, with the same port outside and inside. `fly.toml` ships with
-port 2222.
+ports 2222 to 2241, the range the VM used.
 
 Deploy:
 

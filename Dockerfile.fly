@@ -25,7 +25,8 @@ RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
 FROM alpine:3.22
 # iptables/ip6tables: tailscaled's routing rules. openssh-client-common:
 # ssh-keyscan, for filling known_hosts from the machine (deploy/FLY.md).
-RUN apk add --no-cache ca-certificates iptables ip6tables openssh-client-common
+# openssh-keygen: the entrypoint derives each key's .pub from it.
+RUN apk add --no-cache ca-certificates iptables ip6tables openssh-client-common openssh-keygen
 COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscaled /usr/local/bin/tailscale /usr/local/bin/
 COPY --from=build /out/forge-proxy /usr/local/bin/forge-proxy
 COPY deploy/fly-entrypoint.sh /usr/local/bin/fly-entrypoint.sh
