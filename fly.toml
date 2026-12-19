@@ -32,9 +32,11 @@ kill_timeout = "35s"
   CLIENT_IP_HEADER = "Fly-Client-IP"
   SSH_PROXY_PROTOCOL = "1"
   # The machine's name and tag on the tailnet. The tag is what the tailnet
-  # ACLs allow through to the upstream apps.
+  # ACLs allow through to the upstream apps (which are tag:iap-client). The
+  # auth key in TS_AUTHKEY must be made for this same tag. Changing the tag
+  # of a node that has already joined logs it out: it then needs a new key.
   TS_HOSTNAME = "forge-proxy-fly"
-  TS_TAGS = "tag:forge-proxy"
+  TS_TAGS = "tag:iap"
 
 # The database, the SSH host and CA keys, known_hosts and the Tailscale node
 # state. Losing the host key makes every member's ssh client warn that the
@@ -63,11 +65,24 @@ kill_timeout = "35s"
     [http_service.checks.headers]
       Host = "auth.forgeut.dev"
 
-# SSH: one [[services]] block per port in SSH_UPSTREAMS, same port outside
-# and inside, because the proxy picks the upstream by the port it was
+# The shell ports: one [[services]] block per port, same port outside and
+# inside, because the proxy picks the upstream by the port it was
 # reached on. The live value is the range 2222-2241 (one container sshd per
 # port on deuce). proxy_proto goes with SSH_PROXY_PROTOCOL above: with one
 # and not the other, no one can connect.
+# forge-bbs, behind the bastion: members use the standard port, 22. Inside
+# the machine it is 2022, because Fly's own `fly ssh` service owns port 22
+# there. SSH_UPSTREAMS names the inside port: 2022=forge-bbs:23234|*|reconnect
+[[services]]
+  protocol = "tcp"
+  internal_port = 2022
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+  [[services.ports]]
+    port = 22
+    handlers = ["proxy_proto"]
+
 [[services]]
   protocol = "tcp"
   internal_port = 2222
