@@ -40,6 +40,7 @@ func setEnv(t *testing.T, env map[string]string) (*Config, error) {
 		"SESSION_LIFETIME", "SESSION_IDLE_TIMEOUT", "DEFAULT_LANDING_URL",
 		"SSH_UPSTREAMS", "SSH_HOST_KEY_PATH", "SSH_CA_KEY_PATH",
 		"SSH_KNOWN_HOSTS_PATH", "SSH_LISTEN_ADDR", "SSH_SERVICE_TOKENS",
+		"CLIENT_IP_HEADER", "SSH_PROXY_PROTOCOL",
 	}
 	for _, k := range all {
 		if v, ok := env[k]; ok {
@@ -595,6 +596,38 @@ func TestLoad_SSHServiceTokens(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), tokA) || strings.Contains(err.Error(), tokB) {
 			t.Errorf("%s: error message leaks a token: %v", name, err)
+		}
+	}
+}
+
+func TestLoad_FrontProxySettings(t *testing.T) {
+	cfg, err := setEnv(t, validEnv(t))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ClientIPHeader != "" || cfg.SSHProxyProtocol {
+		t.Errorf("defaults = %q / %v, want both off", cfg.ClientIPHeader, cfg.SSHProxyProtocol)
+	}
+
+	env := validEnv(t)
+	env["CLIENT_IP_HEADER"] = "Fly-Client-IP"
+	env["SSH_PROXY_PROTOCOL"] = "1"
+	cfg, err = setEnv(t, env)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ClientIPHeader != "Fly-Client-IP" || !cfg.SSHProxyProtocol {
+		t.Errorf("got %q / %v", cfg.ClientIPHeader, cfg.SSHProxyProtocol)
+	}
+
+	for key, bad := range map[string]string{
+		"CLIENT_IP_HEADER":   "Fly Client: IP",
+		"SSH_PROXY_PROTOCOL": "yes please",
+	} {
+		env := validEnv(t)
+		env[key] = bad
+		if _, err := setEnv(t, env); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("%s=%q: err = %v, want one naming the variable", key, bad, err)
 		}
 	}
 }

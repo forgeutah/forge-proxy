@@ -81,6 +81,20 @@ type Config struct {
 	// in logs. Empty disables the /internal/ssh API entirely.
 	SSHServiceTokens map[string]string
 
+	// ClientIPHeader names a request header that carries the real client
+	// address, set by a trusted proxy in front of this one (Fly-Client-IP
+	// on Fly.io). Empty means the TCP peer address is the client, which is
+	// right when nothing sits in front. Only set it when every request
+	// reaches the proxy through something that overwrites the header:
+	// anything that can connect directly can otherwise claim any address.
+	ClientIPHeader string
+
+	// SSHProxyProtocol makes every SSH listener require a PROXY protocol
+	// header and take the client address from it. For a TCP forwarder
+	// that sends one (Fly's proxy_proto handler); without it every SSH
+	// log line would carry the forwarder's address.
+	SSHProxyProtocol bool
+
 	LogLevel string
 }
 
@@ -136,6 +150,10 @@ var slackTeamPattern = regexp.MustCompile(`^T[A-Z0-9]+$`)
 // parsers is the point — a role name accepted by one listener but not the
 // other would be a confusing way to be denied.
 var roleNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// headerNameRe is deliberately narrower than an RFC 9110 token: letters,
+// digits and hyphens cover every real forwarding header.
+var headerNameRe = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 
 // Load reads configuration from environment and returns a validated Config.
 // Returns an error naming the specific environment variable on failure.
@@ -223,6 +241,22 @@ func Load() (*Config, error) {
 		}
 	} else if cfg.AuthHost != "" {
 		cfg.DefaultLandingURL = "https://" + cfg.AuthHost + "/"
+	}
+
+	if h := strings.TrimSpace(os.Getenv("CLIENT_IP_HEADER")); h != "" {
+		if !headerNameRe.MatchString(h) {
+			errs = append(errs, fmt.Sprintf("CLIENT_IP_HEADER %q is not a header name (e.g. Fly-Client-IP)", h))
+		} else {
+			cfg.ClientIPHeader = h
+		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("SSH_PROXY_PROTOCOL")); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("SSH_PROXY_PROTOCOL %q must be 1 or 0", raw))
+		}
+		cfg.SSHProxyProtocol = on
 	}
 
 	sshRaw := strings.TrimSpace(os.Getenv("SSH_UPSTREAMS"))

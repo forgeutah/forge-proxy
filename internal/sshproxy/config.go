@@ -22,6 +22,11 @@ type Config struct {
 	// (defaults to "0.0.0.0" via internal/config).
 	ListenAddr string
 
+	// ProxyProtocol makes every listener require a PROXY protocol header
+	// and report the address in it as the client's. Set it only when all
+	// connections arrive through a forwarder that sends one.
+	ProxyProtocol bool
+
 	// Upstreams keys each Upstream by listening port. The server binds one
 	// listener per entry.
 	Upstreams map[int]Upstream

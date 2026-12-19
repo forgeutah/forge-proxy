@@ -1,0 +1,85 @@
+# forge-proxy on Fly.io. See deploy/FLY.md for the first deploy and the move
+# from the exe.dev VM.
+#
+# One machine, one volume. Fly's proxy terminates TLS for the web side and
+# passes the SSH ports through as raw TCP, so forge-proxy is the SSH endpoint
+# and its host key is the one members see. The machine joins the tailnet
+# (deploy/fly-entrypoint.sh) to reach the upstream apps.
+
+app = "forge-proxy"
+primary_region = "sjc"
+
+# The binary drains for up to 30s after SIGTERM.
+kill_signal = "SIGTERM"
+kill_timeout = "35s"
+
+[build]
+  dockerfile = "Dockerfile.fly"
+
+# Settings that are not secret. Everything secret, and the two routing
+# tables (UPSTREAMS, SSH_UPSTREAMS), are Fly secrets: see deploy/FLY.md.
+[env]
+  LISTEN_ADDR = ":8080"
+  BASE_DOMAIN = "forgeut.dev"
+  AUTH_HOST = "auth.forgeut.dev"
+  DB_PATH = "/data/forge.db"
+  SSH_HOST_KEY_PATH = "/data/ssh/host_ed25519_key"
+  SSH_CA_KEY_PATH = "/data/ssh/ca_ed25519_key"
+  SSH_KNOWN_HOSTS_PATH = "/data/ssh/known_hosts"
+  # Fly's proxy is the TCP peer of every request. These two make the proxy
+  # use the member's own address instead: for the per-address sign-in rate
+  # limits, the session record and every log line.
+  CLIENT_IP_HEADER = "Fly-Client-IP"
+  SSH_PROXY_PROTOCOL = "1"
+  # The machine's name and tag on the tailnet. The tag is what the tailnet
+  # ACLs allow through to the upstream apps.
+  TS_HOSTNAME = "forge-proxy-fly"
+  TS_TAGS = "tag:forge-proxy"
+
+# The database, the SSH host and CA keys, known_hosts and the Tailscale node
+# state. Losing the host key makes every member's ssh client warn that the
+# host changed; losing the database loses users, roles and enrolled keys.
+[[mounts]]
+  source = "forge_proxy_data"
+  destination = "/data"
+  snapshot_retention = 14
+
+# Web: every *.forgeut.dev app and the auth host. Sessions and rate limits
+# live in this one process: exactly one machine, always running.
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/healthz"
+    interval = "15s"
+    timeout = "3s"
+    grace_period = "45s"
+    # /healthz only answers on the auth host.
+    [http_service.checks.headers]
+      Host = "auth.forgeut.dev"
+
+# SSH: one [[services]] block per port in SSH_UPSTREAMS, same port outside
+# and inside. proxy_proto goes with SSH_PROXY_PROTOCOL above: with one and
+# not the other, no one can connect.
+[[services]]
+  protocol = "tcp"
+  internal_port = 2222
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 2222
+    handlers = ["proxy_proto"]
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

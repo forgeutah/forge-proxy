@@ -124,6 +124,11 @@ The proxy owns sessions. To sign a user out from your app's perspective, link or
 
 ## First-time deploy
 
+These steps put the proxy on an exe.dev VM. To run it on Fly.io instead,
+which can also carry the [SSH proxy](#ssh-proxy)'s ports, follow
+[`deploy/FLY.md`](deploy/FLY.md); it covers moving an existing VM deployment
+across.
+
 ### 1. Slack app
 
 1. Create a new Slack app in the `forgeutah.slack.com` workspace.
@@ -384,6 +389,8 @@ curl https://auth.forgeutah.tech/readyz
 | `SSH_CA_KEY_PATH` | required when SSH is enabled | Ed25519 CA key used to sign short-TTL certificates for the outbound leg. Generated on first start. Its public half goes in each upstream's `TrustedUserCAKeys`. |
 | `SSH_KNOWN_HOSTS_PATH` | required when SSH is enabled | OpenSSH `known_hosts` used to verify upstream host keys. Missing or unreadable is a **startup failure** — without it the outbound leg would be trust-on-first-use. |
 | `SSH_LISTEN_ADDR` | optional | Bind address for the SSH listeners. Defaults to `0.0.0.0`. |
+| `SSH_PROXY_PROTOCOL` | optional | Set to `1` when every SSH connection arrives through a TCP forwarder that sends a PROXY protocol header (Fly's `proxy_proto` handler). The listeners then require the header and log the address in it as the client's. Leave unset when members connect directly: with it on, a connection with no header is refused. |
+| `CLIENT_IP_HEADER` | optional | Name of a request header in which a trusted proxy in front of this one reports the client's address (`Fly-Client-IP` on Fly.io). When set, that address is used for the per-address sign-in rate limits, the session record, the access log and the `X-Forwarded-For` sent upstream. Leave unset when nothing sits in front: anything that can connect directly could otherwise claim any address. |
 | `SSH_SERVICE_TOKENS` | optional | Enables the [SSH service API](#ssh-service-api-apps-that-run-their-own-ssh-server). `;`-separated `name=token` entries, one per app. Each token must be at least 32 characters and unique. Independent of `SSH_UPSTREAMS`. |
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | optional (Litestream backup only) | The write-only R2 credential. Consumed by the Litestream sidecar's `litestream.yml`, not by the proxy binary. Omit entirely if you're not running Litestream. See [off-host backup](#off-host-backup-optional-litestream--cloudflare-r2). |
 
@@ -575,7 +582,9 @@ is untouched — it stays owned by the cloud provider for host administration.
 
 1. **Allocate ports and open the firewall.** Pick ports outside the
    ephemeral range; one per upstream box (or a contiguous range — see
-   below). Open them to the internet on the exe.dev VM.
+   below). Open them to the internet on the exe.dev VM. (On Fly.io each
+   port is a `[[services]]` block in `fly.toml` instead; see
+   [`deploy/FLY.md`](deploy/FLY.md).)
 
 2. **Configure the listeners.** `SSH_UPSTREAMS` maps each inbound port to
    one upstream and the roles allowed to reach it:

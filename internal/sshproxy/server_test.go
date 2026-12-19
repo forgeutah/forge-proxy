@@ -195,6 +195,9 @@ type harness struct {
 	upstream Upstream
 	logBuf   *syncBuf
 	cancel   context.CancelFunc
+
+	// proxyProtocol turns on Config.ProxyProtocol for this harness.
+	proxyProtocol bool
 }
 
 func startHarness(t *testing.T, opts ...func(*harness)) *harness {
@@ -233,12 +236,15 @@ func startHarness(t *testing.T, opts ...func(*harness)) *harness {
 
 	logger := slog.New(slog.NewJSONHandler(h.logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	cfg := Config{
-		ListenAddr: "127.0.0.1",
-		Upstreams:  map[int]Upstream{h.port: h.upstream},
-		HostKey:    hostKey,
-		AuthHost:   "auth.test",
+		ListenAddr:    "127.0.0.1",
+		ProxyProtocol: h.proxyProtocol,
+		Upstreams:     map[int]Upstream{h.port: h.upstream},
+		HostKey:       hostKey,
+		AuthHost:      "auth.test",
 	}
 	h.server = New(cfg, h.keys, h.users, h.tokens, h.forward, logger)
+	// The same wrapping Run applies to the listeners it binds.
+	ln = h.server.wrapListener(ln)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel

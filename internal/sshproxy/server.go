@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pires/go-proxyproto"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/forgeutah/forge-proxy/internal/sshenroll"
@@ -98,6 +99,10 @@ type pendingEnrollKey struct {
 // in under a second is the common case; ten seconds is comfortably above
 // the noise floor and well below any human-scale handshake time.
 const pendingEnrollTTL = 10 * time.Second
+
+// proxyHeaderTimeout bounds the wait for a PROXY protocol header. The
+// forwarder sends it immediately, so anything slower is not the forwarder.
+const proxyHeaderTimeout = 5 * time.Second
 
 // Server is the SSH bastion's listener subsystem. Holds the long-lived
 // configuration and dispatches per-connection goroutines.
@@ -210,10 +215,12 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 			return fmt.Errorf("sshproxy: listen %s: %w", addr, err)
 		}
+		l = s.wrapListener(l)
 		s.mu.Lock()
 		s.listeners = append(s.listeners, l)
 		s.mu.Unlock()
-		s.logger.Info("ssh_listener_bound", "port", port, "addr", addr, "target", up.Target.Host)
+		s.logger.Info("ssh_listener_bound", "port", port, "addr", addr, "target", up.Target.Host,
+			"proxy_protocol", s.cfg.ProxyProtocol)
 
 		s.wg.Add(1)
 		upstream := up
@@ -225,6 +232,25 @@ func (s *Server) Run(ctx context.Context) error {
 
 	<-ctx.Done()
 	return nil
+}
+
+// wrapListener adds PROXY protocol handling when the config asks for it.
+//
+// The policy is REQUIRE, not USE: a connection with no header did not come
+// through the forwarder, so its claimed source means nothing and it is
+// refused. The header is read lazily, on the handshake's first read,
+// bounded by proxyHeaderTimeout.
+func (s *Server) wrapListener(l net.Listener) net.Listener {
+	if !s.cfg.ProxyProtocol {
+		return l
+	}
+	return &proxyproto.Listener{
+		Listener: l,
+		ConnPolicy: func(proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
+			return proxyproto.REQUIRE, nil
+		},
+		ReadHeaderTimeout: proxyHeaderTimeout,
+	}
 }
 
 // acceptLoop runs the accept loop for one listener. Exits when the listener
@@ -303,6 +329,12 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn, up Upstream) {
 	cfg := s.serverConfig()
 	serverConn, chans, reqs, err := ssh.NewServerConn(raw, cfg)
 	if err != nil {
+		if errors.Is(err, proxyproto.ErrNoProxyProtocol) {
+			// Not a member: a health check or something else that reached
+			// the port without going through the forwarder.
+			s.logger.Debug("ssh_no_proxy_header", "port", up.Port)
+			return
+		}
 		s.logger.Info("ssh_handshake_failed",
 			"port", up.Port,
 			"remote_addr", raw.RemoteAddr().String(),

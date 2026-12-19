@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1.7
+
+# The image fly.toml builds. It differs from ./Dockerfile (the ghcr.io image)
+# in one way: it carries Tailscale, because on Fly there is no host to run
+# tailscaled for it and the upstream apps are only reachable on the tailnet.
+# That needs a shell and root, so the base is Alpine, not distroless.
+
+FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+ARG TARGETOS
+ARG TARGETARCH
+# .git is not in the build context, so the version comes in as a build arg:
+#   fly deploy --build-arg VERSION=$(git describe --tags --always --dirty)
+ARG VERSION=dev
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+ENV CGO_ENABLED=0
+RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+      -ldflags="-s -w -X github.com/forgeutah/forge-proxy/internal/buildinfo.Version=${VERSION}" \
+      -o /out/forge-proxy ./cmd/forge-proxy
+
+FROM alpine:3.22
+# iptables/ip6tables: tailscaled's routing rules. openssh-client-common:
+# ssh-keyscan, for filling known_hosts from the machine (deploy/FLY.md).
+RUN apk add --no-cache ca-certificates iptables ip6tables openssh-client-common
+COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscaled /usr/local/bin/tailscale /usr/local/bin/
+COPY --from=build /out/forge-proxy /usr/local/bin/forge-proxy
+COPY deploy/fly-entrypoint.sh /usr/local/bin/fly-entrypoint.sh
+
+# This runs as root on purpose. tailscaled needs it for the tunnel device,
+# and a Fly volume is mounted owned by root. The container is the only thing
+# in its Fly microVM, and the binary never runs a member's commands: SSH
+# sessions are forwarded to the upstream, not executed here.
+EXPOSE 8080
+VOLUME /data
+
+ENTRYPOINT ["/usr/local/bin/fly-entrypoint.sh"]
