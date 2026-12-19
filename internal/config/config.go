@@ -81,6 +81,20 @@ type Config struct {
 	// in logs. Empty disables the /internal/ssh API entirely.
 	SSHServiceTokens map[string]string
 
+	// ClientIPHeader names a request header that carries the real client
+	// address, set by a trusted proxy in front of this one (Fly-Client-IP
+	// on Fly.io). Empty means the TCP peer address is the client, which is
+	// right when nothing sits in front. Only set it when every request
+	// reaches the proxy through something that overwrites the header:
+	// anything that can connect directly can otherwise claim any address.
+	ClientIPHeader string
+
+	// SSHProxyProtocol makes every SSH listener require a PROXY protocol
+	// header and take the client address from it. For a TCP forwarder
+	// that sends one (Fly's proxy_proto handler); without it every SSH
+	// log line would carry the forwarder's address.
+	SSHProxyProtocol bool
+
 	LogLevel string
 }
 
@@ -125,6 +139,14 @@ type SSHUpstream struct {
 	Port         int
 	Target       *url.URL
 	AllowedRoles []string
+
+	// AnyMember is set by the role list "*": every signed-in member may
+	// connect and AllowedRoles is empty.
+	AnyMember bool
+
+	// Reconnect is set by the "reconnect" option: the proxy keeps a
+	// member's interactive session open across an upstream restart.
+	Reconnect bool
 }
 
 var slackTeamPattern = regexp.MustCompile(`^T[A-Z0-9]+$`)
@@ -136,6 +158,10 @@ var slackTeamPattern = regexp.MustCompile(`^T[A-Z0-9]+$`)
 // parsers is the point — a role name accepted by one listener but not the
 // other would be a confusing way to be denied.
 var roleNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// headerNameRe is deliberately narrower than an RFC 9110 token: letters,
+// digits and hyphens cover every real forwarding header.
+var headerNameRe = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 
 // Load reads configuration from environment and returns a validated Config.
 // Returns an error naming the specific environment variable on failure.
@@ -223,6 +249,22 @@ func Load() (*Config, error) {
 		}
 	} else if cfg.AuthHost != "" {
 		cfg.DefaultLandingURL = "https://" + cfg.AuthHost + "/"
+	}
+
+	if h := strings.TrimSpace(os.Getenv("CLIENT_IP_HEADER")); h != "" {
+		if !headerNameRe.MatchString(h) {
+			errs = append(errs, fmt.Sprintf("CLIENT_IP_HEADER %q is not a header name (e.g. Fly-Client-IP)", h))
+		} else {
+			cfg.ClientIPHeader = h
+		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("SSH_PROXY_PROTOCOL")); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("SSH_PROXY_PROTOCOL %q must be 1 or 0", raw))
+		}
+		cfg.SSHProxyProtocol = on
 	}
 
 	sshRaw := strings.TrimSpace(os.Getenv("SSH_UPSTREAMS"))
@@ -515,8 +557,10 @@ func parseSSHUpstreams(raw string) (map[int]SSHUpstream, error) {
 
 		targetRaw, rolesRaw, ok := strings.Cut(rest, "|")
 		if !ok {
-			return nil, fmt.Errorf("entry %q: role list missing (use 'port=host:port|role1,role2')", entry)
+			return nil, fmt.Errorf("entry %q: role list missing (use 'port=host:port|role1,role2', or '|*' for every member)", entry)
 		}
+		// An optional third segment carries options.
+		rolesRaw, optsRaw, hasOpts := strings.Cut(rolesRaw, "|")
 		targetRaw = strings.TrimSpace(targetRaw)
 		rolesRaw = strings.TrimSpace(rolesRaw)
 		if targetRaw == "" {
@@ -524,6 +568,17 @@ func parseSSHUpstreams(raw string) (map[int]SSHUpstream, error) {
 		}
 		if rolesRaw == "" {
 			return nil, fmt.Errorf("entry %q: empty role list", entry)
+		}
+		reconnect := false
+		if hasOpts {
+			for o := range strings.SplitSeq(optsRaw, ",") {
+				switch strings.TrimSpace(o) {
+				case "reconnect":
+					reconnect = true
+				default:
+					return nil, fmt.Errorf("entry %q: unknown option %q (the only option is 'reconnect')", entry, strings.TrimSpace(o))
+				}
+			}
 		}
 
 		// We accept bare "host:port" — the SSH dialer doesn't care about
@@ -552,19 +607,28 @@ func parseSSHUpstreams(raw string) (map[int]SSHUpstream, error) {
 			return nil, fmt.Errorf("entry %q: target missing port", entry)
 		}
 
+		// "*" on its own admits every signed-in member. It cannot be mixed
+		// with role names: a list that is half wildcard would read as
+		// gated and behave as open.
+		anyMember := rolesRaw == "*"
 		roles := make([]string, 0)
-		for r := range strings.SplitSeq(rolesRaw, ",") {
-			r = strings.TrimSpace(r)
-			if r == "" {
-				return nil, fmt.Errorf("entry %q: empty role name", entry)
+		if !anyMember {
+			for r := range strings.SplitSeq(rolesRaw, ",") {
+				r = strings.TrimSpace(r)
+				if r == "" {
+					return nil, fmt.Errorf("entry %q: empty role name", entry)
+				}
+				if r == "*" {
+					return nil, fmt.Errorf("entry %q: '*' must be the whole role list, not one entry in it", entry)
+				}
+				if !roleNameRe.MatchString(r) {
+					return nil, fmt.Errorf("entry %q: invalid role name %q (must match %s)", entry, r, roleNameRe.String())
+				}
+				roles = append(roles, r)
 			}
-			if !roleNameRe.MatchString(r) {
-				return nil, fmt.Errorf("entry %q: invalid role name %q (must match %s)", entry, r, roleNameRe.String())
+			if len(roles) == 0 {
+				return nil, fmt.Errorf("entry %q: empty role list", entry)
 			}
-			roles = append(roles, r)
-		}
-		if len(roles) == 0 {
-			return nil, fmt.Errorf("entry %q: empty role list", entry)
 		}
 
 		// Expand the range here so nothing downstream needs to know ranges
@@ -585,7 +649,7 @@ func parseSSHUpstreams(raw string) (map[int]SSHUpstream, error) {
 				}
 				target = perPort
 			}
-			m[port] = SSHUpstream{Port: port, Target: target, AllowedRoles: roles}
+			m[port] = SSHUpstream{Port: port, Target: target, AllowedRoles: roles, AnyMember: anyMember, Reconnect: reconnect}
 		}
 	}
 	if len(m) == 0 {

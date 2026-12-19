@@ -13,6 +13,16 @@ type Upstream struct {
 	Port         int
 	Target       *url.URL
 	AllowedRoles []string
+
+	// AnyMember admits every signed-in member, whatever their roles.
+	// AllowedRoles is then empty and not consulted.
+	AnyMember bool
+
+	// Reconnect keeps a member's interactive session open when the
+	// upstream connection drops, and starts it again on a new connection
+	// once the upstream is back. For an upstream that is an application
+	// (forge-bbs), not a shell: see resume.go.
+	Reconnect bool
 }
 
 // Config is the wiring the SSH server takes at construction. Every field is
@@ -21,6 +31,11 @@ type Config struct {
 	// ListenAddr is the bind address each per-port listener uses
 	// (defaults to "0.0.0.0" via internal/config).
 	ListenAddr string
+
+	// ProxyProtocol makes every listener require a PROXY protocol header
+	// and report the address in it as the client's. Set it only when all
+	// connections arrive through a forwarder that sends one.
+	ProxyProtocol bool
 
 	// Upstreams keys each Upstream by listening port. The server binds one
 	// listener per entry.

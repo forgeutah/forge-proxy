@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"time"
 )
 
@@ -195,11 +197,40 @@ func HSTSMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// TrustedClientIPMiddleware replaces r.RemoteAddr with the address in the
+// named header, for deployments where a trusted proxy terminates the
+// client's connection and reports the real address that way (Fly-Client-IP
+// on Fly.io). It must be the outermost middleware: everything after it —
+// the access log, the per-IP rate limiters, the session's recorded
+// address, the X-Forwarded-For sent upstream — reads RemoteAddr.
+//
+// Without it, every request behind such a proxy appears to come from the
+// proxy itself, and the per-IP rate limits become one shared bucket for
+// all users.
+//
+// A request with no header, or one that is not a single IP address, keeps
+// its TCP peer address (health checks arrive this way). An empty header
+// name returns next unchanged.
+func TrustedClientIPMiddleware(header string, next http.Handler) http.Handler {
+	if header == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get(header))); err == nil {
+			// Shallow copy so the caller's request is not mutated. The
+			// port is unknown; "0" keeps RemoteAddr in host:port form.
+			r2 := *r
+			r2.RemoteAddr = net.JoinHostPort(addr.Unmap().String(), "0")
+			r = &r2
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // clientIP strips the port suffix from r.RemoteAddr and returns just the
-// host portion. For a v1 single-VM deploy on exe.dev there is no trusted
-// load balancer in front of the proxy, so X-Forwarded-For is not
-// consulted here. If we ever move behind a trusted L7 LB, this is the
-// function to revisit (and the rate-limiter that uses it).
+// host portion. Forwarding headers are not consulted here: behind a
+// trusted proxy, TrustedClientIPMiddleware has already put the real
+// address in RemoteAddr.
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

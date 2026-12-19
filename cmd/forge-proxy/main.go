@@ -387,14 +387,20 @@ func run() error {
 	})
 
 	// Middleware chain (outermost first):
+	//  0. TrustedClientIP — only when CLIENT_IP_HEADER is set: puts the
+	//     address a trusted front proxy reports into RemoteAddr.
 	//  1. RequestID — guarantees X-Request-Id on every response and a
 	//     per-request slog.Logger on context for all downstream code.
 	//  2. AccessLog — emits one structured line per request at end.
 	//  3. HSTS — Strict-Transport-Security on every response.
 	//  4. dispatcher — host-based routing to authMux or proxyH.
-	rootHandler := httplog.RequestIDMiddleware(
-		httplog.AccessLogMiddleware(
-			httplog.HSTSMiddleware(dispatcher)))
+	rootHandler := httplog.TrustedClientIPMiddleware(cfg.ClientIPHeader,
+		httplog.RequestIDMiddleware(
+			httplog.AccessLogMiddleware(
+				httplog.HSTSMiddleware(dispatcher))))
+	if cfg.ClientIPHeader != "" {
+		slog.Info("client_ip_header_trusted", "header", cfg.ClientIPHeader)
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -534,12 +540,15 @@ func buildSSHSubsystem(
 			Port:         up.Port,
 			Target:       up.Target,
 			AllowedRoles: up.AllowedRoles,
+			AnyMember:    up.AnyMember,
+			Reconnect:    up.Reconnect,
 		}
 	}
 
 	forwarder := sshproxy.NewForwarder(caKey, hostKeyCallback, slog.Default())
 	srv := sshproxy.New(sshproxy.Config{
 		ListenAddr:         cfg.SSHListenAddr,
+		ProxyProtocol:      cfg.SSHProxyProtocol,
 		Upstreams:          upstreams,
 		HostKey:            hostKey,
 		CAKey:              caKey,

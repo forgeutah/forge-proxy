@@ -42,8 +42,21 @@ type testUpstream struct {
 	sessionHandler func(t *testing.T, ch ssh.Channel, reqs <-chan *ssh.Request)
 	directHandler  func(t *testing.T, ch ssh.Channel, reqs <-chan *ssh.Request, extra []byte)
 	observedReqs   []string
+	conns          []net.Conn
 
 	closed chan struct{}
+}
+
+// killConns drops every connection the upstream holds, the way a crashed
+// or killed process does: no exit-status, no goodbye.
+func (u *testUpstream) killConns() {
+	u.mu.Lock()
+	conns := u.conns
+	u.conns = nil
+	u.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
 func newTestUpstream(t *testing.T) *testUpstream {
@@ -80,6 +93,9 @@ func (u *testUpstream) acceptLoop() {
 
 func (u *testUpstream) handleConn(conn net.Conn) {
 	defer conn.Close()
+	u.mu.Lock()
+	u.conns = append(u.conns, conn)
+	u.mu.Unlock()
 	cfg := &ssh.ServerConfig{
 		PublicKeyCallback: func(_ ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
 			// Accept any key — the tests use ed25519 cert signers.
@@ -187,7 +203,7 @@ func startForwarderBastion(t *testing.T, upstream *testUpstream) (string, *Serve
 // startForwarderBastionOpts is startForwarderBastion with control over the
 // outbound host-key callback, so a test can prove the proxy refuses an
 // upstream whose key it does not trust.
-func startForwarderBastionOpts(t *testing.T, upstream *testUpstream, hostKeyCB ssh.HostKeyCallback) (string, *Server) {
+func startForwarderBastionOpts(t *testing.T, upstream *testUpstream, hostKeyCB ssh.HostKeyCallback, mut ...func(*Upstream)) (string, *Server) {
 	t.Helper()
 
 	// Capture server- and forwarder-side events. These were previously
@@ -199,6 +215,9 @@ func startForwarderBastionOpts(t *testing.T, upstream *testUpstream, hostKeyCB s
 	hostKey := genHostSigner(t)
 	upstreamURL, _ := url.Parse("ssh://" + upstream.addr())
 	target := Upstream{Port: 0, Target: upstreamURL, AllowedRoles: []string{"ai-dev"}}
+	for _, m := range mut {
+		m(&target)
+	}
 
 	keys := &stubKeyStore{byFingerprint: map[string]*sshkey.Key{}}
 	users := &stubUserStore{users: map[int64]*user.User{}}

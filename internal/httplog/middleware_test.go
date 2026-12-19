@@ -413,3 +413,69 @@ type flushSpy struct {
 }
 
 func (f flushSpy) Flush() { f.onFlush() }
+
+// TestTrustedClientIP_RateLimitsPerRealClient proves the reason the
+// middleware exists: behind a front proxy every request shares one TCP peer
+// address, and without the header two users would share one bucket.
+func TestTrustedClientIP_RateLimitsPerRealClient(t *testing.T) {
+	_ = newCapturingLogger(t)
+	limiter := NewRateLimiter(1)
+	var seen []string
+	handler := TrustedClientIPMiddleware("Fly-Client-IP",
+		RateLimitMiddleware(limiter, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = append(seen, ClientIP(r))
+		})))
+
+	do := func(clientIP string) int {
+		req := httptest.NewRequest(http.MethodGet, "/auth/callback", nil)
+		req.RemoteAddr = "172.16.0.2:40000" // the front proxy, for everyone
+		if clientIP != "" {
+			req.Header.Set("Fly-Client-IP", clientIP)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if c := do("198.51.100.1"); c != http.StatusOK {
+		t.Fatalf("first client: %d", c)
+	}
+	if c := do("198.51.100.2"); c != http.StatusOK {
+		t.Fatalf("second client shared the first one's bucket: %d", c)
+	}
+	if c := do("198.51.100.1"); c != http.StatusTooManyRequests {
+		t.Fatalf("first client's second request: %d, want 429", c)
+	}
+	if len(seen) != 2 || seen[0] != "198.51.100.1" || seen[1] != "198.51.100.2" {
+		t.Errorf("handlers saw %v", seen)
+	}
+}
+
+// TestTrustedClientIP_FallsBackToPeerAddress covers the requests that keep
+// their TCP peer address: no header, a value that is not one IP address,
+// and the middleware disabled.
+func TestTrustedClientIP_FallsBackToPeerAddress(t *testing.T) {
+	for _, tc := range []struct{ name, header, value, want string }{
+		{"no header", "Fly-Client-IP", "", "172.16.0.2"},
+		{"not an address", "Fly-Client-IP", "evil, 1.2.3.4", "172.16.0.2"},
+		{"disabled", "", "198.51.100.1", "172.16.0.2"},
+		{"ipv6", "Fly-Client-IP", "2001:db8::1", "2001:db8::1"},
+		{"mapped ipv4", "Fly-Client-IP", "::ffff:198.51.100.9", "198.51.100.9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got string
+			handler := TrustedClientIPMiddleware(tc.header, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				got = ClientIP(r)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "172.16.0.2:40000"
+			if tc.value != "" {
+				req.Header.Set("Fly-Client-IP", tc.value)
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			if got != tc.want {
+				t.Errorf("ClientIP = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

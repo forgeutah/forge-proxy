@@ -40,6 +40,7 @@ func setEnv(t *testing.T, env map[string]string) (*Config, error) {
 		"SESSION_LIFETIME", "SESSION_IDLE_TIMEOUT", "DEFAULT_LANDING_URL",
 		"SSH_UPSTREAMS", "SSH_HOST_KEY_PATH", "SSH_CA_KEY_PATH",
 		"SSH_KNOWN_HOSTS_PATH", "SSH_LISTEN_ADDR", "SSH_SERVICE_TOKENS",
+		"CLIENT_IP_HEADER", "SSH_PROXY_PROTOCOL",
 	}
 	for _, k := range all {
 		if v, ok := env[k]; ok {
@@ -595,6 +596,73 @@ func TestLoad_SSHServiceTokens(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), tokA) || strings.Contains(err.Error(), tokB) {
 			t.Errorf("%s: error message leaks a token: %v", name, err)
+		}
+	}
+}
+
+func TestLoad_FrontProxySettings(t *testing.T) {
+	cfg, err := setEnv(t, validEnv(t))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ClientIPHeader != "" || cfg.SSHProxyProtocol {
+		t.Errorf("defaults = %q / %v, want both off", cfg.ClientIPHeader, cfg.SSHProxyProtocol)
+	}
+
+	env := validEnv(t)
+	env["CLIENT_IP_HEADER"] = "Fly-Client-IP"
+	env["SSH_PROXY_PROTOCOL"] = "1"
+	cfg, err = setEnv(t, env)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ClientIPHeader != "Fly-Client-IP" || !cfg.SSHProxyProtocol {
+		t.Errorf("got %q / %v", cfg.ClientIPHeader, cfg.SSHProxyProtocol)
+	}
+
+	for key, bad := range map[string]string{
+		"CLIENT_IP_HEADER":   "Fly Client: IP",
+		"SSH_PROXY_PROTOCOL": "yes please",
+	} {
+		env := validEnv(t)
+		env[key] = bad
+		if _, err := setEnv(t, env); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("%s=%q: err = %v, want one naming the variable", key, bad, err)
+		}
+	}
+}
+
+func TestParseSSHUpstreams_AnyMemberAndReconnect(t *testing.T) {
+	m, err := parseSSHUpstreams("22=forge-bbs:23234|*|reconnect;2222=deuce:22|ai-dev,admin")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	bbs, deuce := m[22], m[2222]
+	if !bbs.AnyMember || !bbs.Reconnect || len(bbs.AllowedRoles) != 0 {
+		t.Errorf("bbs = %+v, want any member with reconnect and no role list", bbs)
+	}
+	if deuce.AnyMember || deuce.Reconnect || len(deuce.AllowedRoles) != 2 {
+		t.Errorf("deuce = %+v, want gated, no reconnect", deuce)
+	}
+
+	// Options and the wildcard are independent of each other.
+	m, err = parseSSHUpstreams("22=app:22|members|reconnect;23=app:23|*")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if m[22].AnyMember || !m[22].Reconnect || m[23].Reconnect || !m[23].AnyMember {
+		t.Errorf("got %+v / %+v", m[22], m[23])
+	}
+
+	for _, bad := range []string{
+		"22=app:22|*,admin",    // half wildcard: reads gated, would behave open
+		"22=app:22|admin,*",    //
+		"22=app:22|*|reconect", // misspelt option must not be ignored
+		"22=app:22|*|",         // empty option
+		"22=app:22||reconnect", // options but no role list
+	} {
+		if _, err := parseSSHUpstreams(bad); err == nil {
+			t.Errorf("%q parsed, want an error", bad)
 		}
 	}
 }
