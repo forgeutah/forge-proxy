@@ -208,14 +208,17 @@ has what the app must do; this is the proxy's side.
 
 1. Put the app on the tailnet and allow `tag:iap` to reach its SSH
    port.
-2. Add its entry to `SSH_UPSTREAMS`, keeping what is already there:
+2. Add its entry to `SSH_UPSTREAMS`, keeping what is already there. The
+   port is the one **inside** the machine:
 
    ```sh
-   fly secrets set --stage 'SSH_UPSTREAMS=22=forge-bbs:23234|*|reconnect;2222-2241=...'
+   fly secrets set --stage 'SSH_UPSTREAMS=2022=forge-bbs:23234|*|reconnect;2222-2241=...'
    ```
 
-3. Add a `[[services]]` block for the port to `fly.toml`, the same as the
-   existing ones (`internal_port = 22`, `port = 22`, `proxy_proto`).
+3. Add a `[[services]]` block for it to `fly.toml`. To give members the
+   standard port 22, map it to another port inside (`port = 22`,
+   `internal_port = 2022`): Fly's own `fly ssh` service owns port 22 inside
+   the machine. forge-bbs is set up this way already.
 4. Scan the app's host key and deploy:
 
    ```sh
