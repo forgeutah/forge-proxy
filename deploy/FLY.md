@@ -198,6 +198,35 @@ To add a port: add it to `SSH_UPSTREAMS` (`fly secrets set --stage`), add a
 `[[services]]` block for it to `fly.toml`, scan its host key as above, and
 deploy.
 
+## Putting an application behind the bastion
+
+For an app that speaks SSH itself and has no public port of its own
+(forge-bbs on an exe.dev VM). README, "Applications behind the bastion",
+has what the app must do; this is the proxy's side.
+
+1. Put the app on the tailnet and allow `tag:forge-proxy` to reach its SSH
+   port.
+2. Add its entry to `SSH_UPSTREAMS`, keeping what is already there:
+
+   ```sh
+   fly secrets set --stage 'SSH_UPSTREAMS=22=forge-bbs:23234|*|reconnect;2222-2241=...'
+   ```
+
+3. Add a `[[services]]` block for the port to `fly.toml`, the same as the
+   existing ones (`internal_port = 22`, `port = 22`, `proxy_proto`).
+4. Scan the app's host key and deploy:
+
+   ```sh
+   fly ssh console -C 'sh -c "ssh-keyscan -p 23234 forge-bbs >> /data/ssh/known_hosts"'
+   fly deploy --build-arg VERSION=$(git describe --tags --always --dirty)
+   ```
+
+5. Point the app's name at forge-proxy: in Cloudflare, `bbs` as an `A` and
+   an `AAAA` record with forge-proxy's addresses, **DNS only**.
+
+Members who connected to the app directly before will get a host-key
+warning once: the key they now see is forge-proxy's.
+
 ## Upgrades
 
 From a checkout of the version you want:

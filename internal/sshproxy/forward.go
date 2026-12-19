@@ -60,72 +60,11 @@ func (f *ChannelForwarder) Handle(ctx context.Context, ac *AuthenticatedConn) er
 		return errors.New("sshproxy: nil AuthenticatedConn field")
 	}
 
-	principal := ac.User.Email
-	if principal == "" {
-		return errors.New("sshproxy: empty user email — refusing to mint upstream cert without principal")
-	}
-
-	certSigner, err := sshca.Mint(ctx, f.caKey, principal, certTTL, nil)
+	upstreamClient, err := f.dialUpstream(ctx, ac)
 	if err != nil {
-		f.logger.Error("ssh_upstream_cert_mint_failed",
-			"user_id", ac.User.ID, "error", err.Error())
-		return fmt.Errorf("mint upstream cert: %w", err)
+		return err
 	}
-
-	clientCfg := &ssh.ClientConfig{
-		User:            principal,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(certSigner)},
-		HostKeyCallback: f.knownHosts,
-		Timeout:         dialTimeout,
-	}
-	clientCfg.KeyExchanges = []string{
-		"sntrup761x25519-sha512@openssh.com",
-		"curve25519-sha256",
-		"curve25519-sha256@libssh.org",
-	}
-	clientCfg.Ciphers = []string{
-		"chacha20-poly1305@openssh.com",
-		"aes256-gcm@openssh.com",
-		"aes128-gcm@openssh.com",
-	}
-	clientCfg.MACs = []string{
-		"hmac-sha2-256-etm@openssh.com",
-		"hmac-sha2-512-etm@openssh.com",
-	}
-
 	upstreamAddr := ac.Target.Target.Host
-	rawConn, err := net.DialTimeout("tcp", upstreamAddr, dialTimeout)
-	if err != nil {
-		f.logger.Warn("ssh_upstream_dial_failed",
-			"target", upstreamAddr,
-			"user_id", ac.User.ID,
-			"error", err.Error())
-		return fmt.Errorf("dial upstream: %w", err)
-	}
-	sshClientConn, upChans, upReqs, err := ssh.NewClientConn(rawConn, upstreamAddr, clientCfg)
-	if err != nil {
-		_ = rawConn.Close()
-		// Distinguish host-key-mismatch (from the knownhosts callback)
-		// from other handshake failures so operators can grep for the
-		// specific event. knownhosts.KeyError is returned both for
-		// "host not in known_hosts" and "key mismatch with stored
-		// entry" — we collapse those to one log signal.
-		var keyErr *knownhosts.KeyError
-		if errors.As(err, &keyErr) {
-			f.logger.Warn("ssh_upstream_host_key_mismatch",
-				"target", upstreamAddr,
-				"user_id", ac.User.ID,
-				"error", err.Error())
-		} else {
-			f.logger.Warn("ssh_upstream_handshake_failed",
-				"target", upstreamAddr,
-				"user_id", ac.User.ID,
-				"error", err.Error())
-		}
-		return fmt.Errorf("upstream handshake: %w", err)
-	}
-	upstreamClient := ssh.NewClient(sshClientConn, upChans, upReqs)
-	defer upstreamClient.Close()
 
 	f.logger.Info("ssh_session_opened",
 		"user_id", ac.User.ID,
@@ -134,6 +73,12 @@ func (f *ChannelForwarder) Handle(ctx context.Context, ac *AuthenticatedConn) er
 		"target", upstreamAddr,
 		"fingerprint", ac.Fingerprint,
 		"client_addr", ac.ClientAddr)
+
+	if ac.Target.Reconnect {
+		// The upstream connection is replaceable: see resume.go.
+		return f.handleResumable(ctx, ac, upstreamClient)
+	}
+	defer upstreamClient.Close()
 
 	// Per-session cancellation: closes both connections, all goroutines
 	// drain on the next read/write attempt.
@@ -196,6 +141,85 @@ func (f *ChannelForwarder) Handle(ctx context.Context, ac *AuthenticatedConn) er
 	chanWG.Wait()
 	wg.Wait()
 	return nil
+}
+
+// dialUpstream opens the outbound SSH connection to ac's upstream as the
+// member's Slack identity, with a freshly minted certificate. Failures are
+// logged here; the caller only decides what to do about them.
+func (f *ChannelForwarder) dialUpstream(ctx context.Context, ac *AuthenticatedConn) (*ssh.Client, error) {
+	principal := ac.User.Email
+	if principal == "" {
+		return nil, errors.New("sshproxy: empty user email — refusing to mint upstream cert without principal")
+	}
+
+	// The fingerprint of the key the member signed in with rides along as
+	// a certificate extension. An upstream that knows members by their own
+	// keys (forge-bbs) reads it; sshd ignores extensions it does not know.
+	var ext map[string]string
+	if ac.Fingerprint != "" {
+		ext = map[string]string{sshca.FingerprintExtension: ac.Fingerprint}
+	}
+	certSigner, err := sshca.MintWithExtensions(ctx, f.caKey, principal, ext, certTTL, nil)
+	if err != nil {
+		f.logger.Error("ssh_upstream_cert_mint_failed",
+			"user_id", ac.User.ID, "error", err.Error())
+		return nil, fmt.Errorf("mint upstream cert: %w", err)
+	}
+
+	clientCfg := &ssh.ClientConfig{
+		User:            principal,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(certSigner)},
+		HostKeyCallback: f.knownHosts,
+		Timeout:         dialTimeout,
+	}
+	clientCfg.KeyExchanges = []string{
+		"sntrup761x25519-sha512@openssh.com",
+		"curve25519-sha256",
+		"curve25519-sha256@libssh.org",
+	}
+	clientCfg.Ciphers = []string{
+		"chacha20-poly1305@openssh.com",
+		"aes256-gcm@openssh.com",
+		"aes128-gcm@openssh.com",
+	}
+	clientCfg.MACs = []string{
+		"hmac-sha2-256-etm@openssh.com",
+		"hmac-sha2-512-etm@openssh.com",
+	}
+
+	upstreamAddr := ac.Target.Target.Host
+	dialer := net.Dialer{Timeout: dialTimeout}
+	rawConn, err := dialer.DialContext(ctx, "tcp", upstreamAddr)
+	if err != nil {
+		f.logger.Warn("ssh_upstream_dial_failed",
+			"target", upstreamAddr,
+			"user_id", ac.User.ID,
+			"error", err.Error())
+		return nil, fmt.Errorf("dial upstream: %w", err)
+	}
+	sshClientConn, upChans, upReqs, err := ssh.NewClientConn(rawConn, upstreamAddr, clientCfg)
+	if err != nil {
+		_ = rawConn.Close()
+		// Distinguish host-key-mismatch (from the knownhosts callback)
+		// from other handshake failures so operators can grep for the
+		// specific event. knownhosts.KeyError is returned both for
+		// "host not in known_hosts" and "key mismatch with stored
+		// entry" — we collapse those to one log signal.
+		var keyErr *knownhosts.KeyError
+		if errors.As(err, &keyErr) {
+			f.logger.Warn("ssh_upstream_host_key_mismatch",
+				"target", upstreamAddr,
+				"user_id", ac.User.ID,
+				"error", err.Error())
+		} else {
+			f.logger.Warn("ssh_upstream_handshake_failed",
+				"target", upstreamAddr,
+				"user_id", ac.User.ID,
+				"error", err.Error())
+		}
+		return nil, fmt.Errorf("upstream handshake: %w", err)
+	}
+	return ssh.NewClient(sshClientConn, upChans, upReqs), nil
 }
 
 // clientWait wraps ServerConn.Wait so we can select on its completion.

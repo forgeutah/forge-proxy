@@ -384,7 +384,7 @@ curl https://auth.forgeutah.tech/readyz
 | `SESSION_IDLE_TIMEOUT` | optional | Sliding idle timeout. Defaults to `336h` (14 days). Must be ≤ `SESSION_LIFETIME`. |
 | `DEFAULT_LANDING_URL` | optional | Where signed-in users land when they hit the auth host root without an explicit `return_to`. Defaults to `https://<AUTH_HOST>/`. |
 | `LOG_LEVEL` | optional | One of `debug`, `info`, `warn`, `error`. Defaults to `info`. |
-| `SSH_UPSTREAMS` | optional | Enables the [SSH proxy](#ssh-proxy). `;`-separated `port=host:port\|roles` entries, or `lowPort-highPort=host\|roles` for a [port range](#port-ranges-one-vm-many-containers). Leave empty to disable SSH entirely. |
+| `SSH_UPSTREAMS` | optional | Enables the [SSH proxy](#ssh-proxy). `;`-separated `port=host:port\|roles` entries, or `lowPort-highPort=host\|roles` for a [port range](#port-ranges-one-vm-many-containers). `*` as the role list admits every member, and a third segment `\|reconnect` is for [applications behind the bastion](#applications-behind-the-bastion). Leave empty to disable SSH entirely. |
 | `SSH_HOST_KEY_PATH` | required when SSH is enabled | Ed25519 host key the listeners present. Generated on first start; keep it on a persistent volume or clients will warn about a changed host key. |
 | `SSH_CA_KEY_PATH` | required when SSH is enabled | Ed25519 CA key used to sign short-TTL certificates for the outbound leg. Generated on first start. Its public half goes in each upstream's `TrustedUserCAKeys`. |
 | `SSH_KNOWN_HOSTS_PATH` | required when SSH is enabled | OpenSSH `known_hosts` used to verify upstream host keys. Missing or unreadable is a **startup failure** — without it the outbound leg would be trust-on-first-use. |
@@ -672,6 +672,47 @@ for port in $(seq 2300 2310); do
   ssh-keyscan -p "$port" deuce.tailnet >> /var/lib/forge-proxy/ssh/known_hosts
 done
 ```
+
+### Applications behind the bastion
+
+A shell box is not the only thing the bastion can front. An application
+that speaks SSH itself (forge-bbs) can sit behind it too, which is how such
+an app is reached when its own host has no public SSH port. Two additions
+to the `SSH_UPSTREAMS` grammar exist for this:
+
+```sh
+SSH_UPSTREAMS=22=forge-bbs:23234|*|reconnect;2222-2241=deuce|deuce,admin
+```
+
+- **`*` as the role list** admits every signed-in member. It must be the
+  whole list; `*,admin` is an error.
+- **`reconnect`**, in an optional third `|` segment, keeps a member's
+  session open when the app restarts. The member's SSH connection ends at
+  the proxy, so it survives the upstream one: when the app drops, the proxy
+  tells the member, redials once a second for up to two minutes, and starts
+  their session again with their terminal at its current size. They see the
+  app redraw from its first screen; anything they were typing is lost. A
+  restart of forge-proxy itself still disconnects everyone.
+
+Only interactive sessions (ones that asked for a terminal) are started
+again, and on a `reconnect` port only sessions are allowed: no port
+forwards. Do not put `reconnect` on a shell upstream: a shell that dies
+should end the session, not be replaced with an empty one.
+
+What the application has to do:
+
+| | |
+|---|---|
+| **Trust the proxy's CA** | Accept only user certificates signed by the proxy's CA key (`ssh_ca_public_key` in the proxy's log, or `ca_ed25519_key.pub`). Refuse plain public keys: nothing else should be signing in. |
+| **Read who it is** | The certificate's key ID and only principal are the member's email. The extension `forge-fingerprint@forgeut.dev` holds the SHA256 fingerprint of the key the member signed in to the proxy with, so an app that already looks members up with `GET /internal/ssh/identity?fingerprint=...` keeps doing that, with the fingerprint from the extension instead of from the connection. |
+| **Check the certificate at sign-in only** | It is valid for two minutes, enough for the handshake. |
+| **Ask for a reconnect when restarting** | End each session with exit status **75**. The proxy reconnects on that, and on a connection that drops with no exit status at all (a crash). Any other exit status means the member left, and ends their session. |
+| **Leave enrollment to the proxy** | A member with an unknown key gets the sign-in link from the proxy, before the app is ever dialed. The app does not need `POST /internal/ssh/enroll`. |
+| **Stay off the internet** | Reachable only from the proxy (tailnet ACL: `tag:forge-proxy` to the app's SSH port). |
+
+What changes for members: the host key they see is forge-proxy's, not the
+app's, and the app sees the proxy's address, not theirs. The app's own host
+key goes in the proxy's `known_hosts` like any other upstream's.
 
 ### First-time enrollment
 

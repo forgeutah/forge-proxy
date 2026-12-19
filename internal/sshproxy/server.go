@@ -374,7 +374,7 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn, up Upstream) {
 		return
 	}
 
-	if !rolesIntersect(u.Roles, up.AllowedRoles) {
+	if !up.AnyMember && !rolesIntersect(u.Roles, up.AllowedRoles) {
 		s.logger.Warn("ssh_role_denied",
 			"port", up.Port,
 			"user_id", u.ID,

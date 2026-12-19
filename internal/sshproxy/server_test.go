@@ -548,3 +548,31 @@ func TestRolesIntersect_TableDriven(t *testing.T) {
 		})
 	}
 }
+
+// TestServer_AnyMemberUpstreamAdmitsAUserWithNoRoles covers an upstream
+// open to every signed-in member (role list "*"): a user with no roles at
+// all reaches the forwarder.
+func TestServer_AnyMemberUpstreamAdmitsAUserWithNoRoles(t *testing.T) {
+	h := startHarness(t, func(h *harness) {
+		h.upstream.AllowedRoles = nil
+		h.upstream.AnyMember = true
+	})
+	signer := genClientSigner(t)
+	fp := ssh.FingerprintSHA256(signer.PublicKey())
+	h.keys.byFingerprint[fp] = &sshkey.Key{Fingerprint: fp, UserID: 9}
+	h.users.users[9] = &user.User{ID: 9, Email: "new@example.com"}
+
+	client, err := dialClient(t, h, "forge", []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(h.forward.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := len(h.forward.snapshot()); n != 1 {
+		t.Fatalf("forwarder invoked %d times, want 1", n)
+	}
+}

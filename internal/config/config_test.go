@@ -631,3 +631,38 @@ func TestLoad_FrontProxySettings(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSSHUpstreams_AnyMemberAndReconnect(t *testing.T) {
+	m, err := parseSSHUpstreams("22=forge-bbs:23234|*|reconnect;2222=deuce:22|ai-dev,admin")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	bbs, deuce := m[22], m[2222]
+	if !bbs.AnyMember || !bbs.Reconnect || len(bbs.AllowedRoles) != 0 {
+		t.Errorf("bbs = %+v, want any member with reconnect and no role list", bbs)
+	}
+	if deuce.AnyMember || deuce.Reconnect || len(deuce.AllowedRoles) != 2 {
+		t.Errorf("deuce = %+v, want gated, no reconnect", deuce)
+	}
+
+	// Options and the wildcard are independent of each other.
+	m, err = parseSSHUpstreams("22=app:22|members|reconnect;23=app:23|*")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if m[22].AnyMember || !m[22].Reconnect || m[23].Reconnect || !m[23].AnyMember {
+		t.Errorf("got %+v / %+v", m[22], m[23])
+	}
+
+	for _, bad := range []string{
+		"22=app:22|*,admin",    // half wildcard: reads gated, would behave open
+		"22=app:22|admin,*",    //
+		"22=app:22|*|reconect", // misspelt option must not be ignored
+		"22=app:22|*|",         // empty option
+		"22=app:22||reconnect", // options but no role list
+	} {
+		if _, err := parseSSHUpstreams(bad); err == nil {
+			t.Errorf("%q parsed, want an error", bad)
+		}
+	}
+}

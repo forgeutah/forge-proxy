@@ -38,6 +38,19 @@ const validBeforeSkew = 30 * time.Second
 // The `now` hook defaults to time.Now when nil; tests use it to drive
 // validity-window math deterministically.
 func Mint(ctx context.Context, ca ssh.Signer, principal string, ttl time.Duration, now func() time.Time) (ssh.Signer, error) {
+	return MintWithExtensions(ctx, ca, principal, nil, ttl, now)
+}
+
+// FingerprintExtension is the certificate extension that carries the
+// SHA256 fingerprint of the key the member authenticated to the proxy
+// with. An upstream that identifies members by their own keys reads it;
+// OpenSSH's sshd ignores extensions it does not recognise.
+const FingerprintExtension = "forge-fingerprint@forgeut.dev"
+
+// MintWithExtensions is Mint with extra certificate extensions added
+// beside permit-pty. Extensions are signed, so an upstream that trusts the
+// CA can trust their values.
+func MintWithExtensions(ctx context.Context, ca ssh.Signer, principal string, extensions map[string]string, ttl time.Duration, now func() time.Time) (ssh.Signer, error) {
 	if ca == nil {
 		return nil, ErrInvalidCA
 	}
@@ -81,6 +94,9 @@ func Mint(ctx context.Context, ca ssh.Signer, principal string, ttl time.Duratio
 				"permit-pty": "",
 			},
 		},
+	}
+	for k, v := range extensions {
+		cert.Permissions.Extensions[k] = v
 	}
 	if err := cert.SignCert(rand.Reader, ca); err != nil {
 		return nil, fmt.Errorf("sshca: sign cert: %w", err)
