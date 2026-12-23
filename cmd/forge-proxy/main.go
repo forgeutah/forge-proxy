@@ -24,6 +24,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
+	"github.com/forgeutah/forge-proxy/internal/appsignin"
 	"github.com/forgeutah/forge-proxy/internal/auth"
 	"github.com/forgeutah/forge-proxy/internal/config"
 	"github.com/forgeutah/forge-proxy/internal/db"
@@ -354,6 +355,20 @@ func run() error {
 		// Enrollment runs on the auth host because it completes through the
 		// existing Slack OIDC flow.
 		sshEnrollH.Mount(authMux)
+	}
+
+	// App sign-in (optional): a desktop or phone app sends the member to
+	// their browser to sign in, and takes a session of its own back.
+	if len(cfg.AppSignInClients) > 0 {
+		appsignin.New(appsignin.Options{
+			Clients:      cfg.AppSignInClients,
+			Sessions:     sessions,
+			Users:        users,
+			AuthHost:     cfg.AuthHost,
+			BaseDomain:   cfg.BaseDomain,
+			CookieDomain: cfg.CookieDomain,
+		}).Mount(authMux, httplog.NewRateLimiter(10))
+		slog.Info("app sign-in enabled", "apps", len(cfg.AppSignInClients))
 	}
 
 	// The web handler owns "/" and must be registered after the more

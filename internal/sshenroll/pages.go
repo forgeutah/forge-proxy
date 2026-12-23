@@ -39,15 +39,55 @@ type page struct {
 	cursor    bool   // blinking caret after the heading, as on the sign-in card
 	lede      string // trusted HTML
 	body      string // trusted HTML, placed in the card below the lede
+	eyebrow   string // small label over the heading; "ssh key" when empty
+	sub       string // word beside the build under the logo; "ssh" when empty
+	head      string // trusted HTML, added to <head>
 }
+
+// Card is the content of one page in the shared card, for the other
+// packages that render server-side pages on the auth host. Lede, Body and
+// Head are trusted HTML: escape anything a request supplied.
+type Card struct {
+	Title     string // <title> prefix
+	PillClass string // ok | warn | err | idle
+	PillText  string
+	Eyebrow   string // small label over the heading
+	Sub       string // word beside the build under the logo
+	Heading   string
+	Lede      string
+	Body      string
+	Head      string
+}
+
+// WriteCard sends c in the shared card with the headers every such page
+// carries. csp replaces the default policy when it is not empty: a page
+// with a form needs a form-action the enrollment pages do not.
+func WriteCard(w http.ResponseWriter, status int, c Card, csp string) {
+	writePageCSP(w, status, page{
+		title: c.Title, pillClass: c.PillClass, pillText: c.PillText,
+		heading: c.Heading, lede: c.Lede, body: c.Body,
+		eyebrow: c.Eyebrow, sub: c.Sub, head: c.Head,
+	}, csp)
+}
+
+// BaseCSP is the policy of a page that only shows something. A caller of
+// WriteCard that needs more starts from it.
+const BaseCSP = pageCSP
 
 // writePage sends p with the headers every enrollment page carries.
 //
 // Referrer-Policy is no-referrer because the URL holds the one-time token.
 func writePage(w http.ResponseWriter, status int, p page) {
+	writePageCSP(w, status, p, "")
+}
+
+func writePageCSP(w http.ResponseWriter, status int, p page, csp string) {
+	if csp == "" {
+		csp = pageCSP
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", pageCSP)
+	h.Set("Content-Security-Policy", csp)
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(status)
@@ -56,6 +96,13 @@ func writePage(w http.ResponseWriter, status int, p page) {
 
 func (p page) render() string {
 	build := html.EscapeString(buildLabel(buildinfo.Get()))
+	eyebrow, sub := p.eyebrow, p.sub
+	if eyebrow == "" {
+		eyebrow = "ssh key"
+	}
+	if sub == "" {
+		sub = "ssh"
+	}
 	cursor := ""
 	if p.cursor {
 		cursor = `<span class="cursor"></span>`
@@ -70,7 +117,7 @@ func (p page) render() string {
 <link rel="icon" type="image/svg+xml" href="/images/forge-icon.svg">
 <link rel="stylesheet" href="/styles/tokens.css">
 <link rel="stylesheet" href="/styles/auth.css">
-</head>
+` + p.head + `</head>
 <body>
 <div class="auth-stage">
 <div class="auth-dotgrid"></div>
@@ -90,13 +137,13 @@ func (p page) render() string {
 ` + forgeMarkSVG + `
 <div>
 <div class="text">forge<span class="accent">/</span>auth</div>
-<span class="sub">ssh · ` + build + `</span>
+<span class="sub">` + html.EscapeString(sub) + ` · ` + build + `</span>
 </div>
 </div>
 <span class="pill ` + p.pillClass + `"><span class="pill-dot"></span> ` + html.EscapeString(p.pillText) + `</span>
 </div>
 <div>
-<span class="eyebrow">ssh key</span>
+<span class="eyebrow">` + html.EscapeString(eyebrow) + `</span>
 <h1 class="card-title">` + html.EscapeString(p.heading) + cursor + `</h1>
 <p class="lede">` + p.lede + `</p>
 </div>
