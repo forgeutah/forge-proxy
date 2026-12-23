@@ -81,6 +81,14 @@ type Config struct {
 	// in logs. Empty disables the /internal/ssh API entirely.
 	SSHServiceTokens map[string]string
 
+	// AppSignInClients are the apps that may sign a member in through
+	// their browser and take the session back (internal/appsignin): a
+	// desktop or phone app showing Forge sites in its own window. Keyed by
+	// the name the member is shown; the value is the app's redirect URI,
+	// in a scheme of its own (forgebbs://signed-in). Empty disables the
+	// /auth/app routes entirely.
+	AppSignInClients map[string]string
+
 	// ClientIPHeader names a request header that carries the real client
 	// address, set by a trusted proxy in front of this one (Fly-Client-IP
 	// on Fly.io). Empty means the TCP peer address is the client, which is
@@ -303,10 +311,77 @@ func Load() (*Config, error) {
 		}
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("APP_SIGNIN_CLIENTS")); raw != "" {
+		m, err := parseAppSignInClients(raw)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("APP_SIGNIN_CLIENTS: %v", err))
+		} else {
+			cfg.AppSignInClients = m
+		}
+	}
+
 	if len(errs) > 0 {
 		return nil, errors.New("invalid configuration: " + strings.Join(errs, "; "))
 	}
 	return cfg, nil
+}
+
+// appNameRe keeps an app's name to what is safe in a log line, an env file
+// and a page: letters, digits, spaces and a little punctuation.
+var appNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$`)
+
+// webSchemes are the schemes an app's redirect URI may not use. A code sent
+// to one of these goes to a web page or is run by the browser, not handed
+// to an app.
+var webSchemes = map[string]bool{
+	"http": true, "https": true, "javascript": true, "data": true, "file": true,
+	"blob": true, "about": true, "vbscript": true, "ws": true, "wss": true, "ftp": true,
+}
+
+// parseAppSignInClients parses "name=uri;name=uri" into a map keyed by the
+// app's name. A redirect URI is in a scheme of the app's own
+// (forgebbs://signed-in), with no query, fragment or user. Names and URIs
+// are each unique: two apps answering to one URI could take each other's
+// codes.
+func parseAppSignInClients(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	seen := make(map[string]string)
+	for _, entry := range strings.Split(raw, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		name, uri, ok := strings.Cut(entry, "=")
+		name, uri = strings.TrimSpace(name), strings.TrimSpace(uri)
+		if !ok || name == "" || uri == "" {
+			return nil, fmt.Errorf("entry %q must be name=uri", entry)
+		}
+		if !appNameRe.MatchString(name) {
+			return nil, fmt.Errorf("app name %q must be letters, digits, spaces, dots, dashes or underscores, at most 40", name)
+		}
+		u, err := url.Parse(uri)
+		if err != nil || u.Scheme == "" || u.Host == "" && u.Opaque == "" && u.Path == "" {
+			return nil, fmt.Errorf("redirect URI for %q is not a URI", name)
+		}
+		if webSchemes[strings.ToLower(u.Scheme)] {
+			return nil, fmt.Errorf("redirect URI for %q must use the app's own scheme, not %s", name, u.Scheme)
+		}
+		if u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return nil, fmt.Errorf("redirect URI for %q must have no query, fragment or user", name)
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("app %q is listed twice", name)
+		}
+		if other, dup := seen[uri]; dup {
+			return nil, fmt.Errorf("apps %q and %q share a redirect URI", other, name)
+		}
+		out[name] = uri
+		seen[uri] = name
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no entries")
+	}
+	return out, nil
 }
 
 // minServiceTokenLen matches the PROXY_SECRET floor: a service token is the

@@ -392,6 +392,7 @@ curl https://auth.forgeutah.tech/readyz
 | `SSH_PROXY_PROTOCOL` | optional | Set to `1` when every SSH connection arrives through a TCP forwarder that sends a PROXY protocol header (Fly's `proxy_proto` handler). The listeners then require the header and log the address in it as the client's. Leave unset when members connect directly: with it on, a connection with no header is refused. |
 | `CLIENT_IP_HEADER` | optional | Name of a request header in which a trusted proxy in front of this one reports the client's address (`Fly-Client-IP` on Fly.io). When set, that address is used for the per-address sign-in rate limits, the session record, the access log and the `X-Forwarded-For` sent upstream. Leave unset when nothing sits in front: anything that can connect directly could otherwise claim any address. |
 | `SSH_SERVICE_TOKENS` | optional | Enables the [SSH service API](#ssh-service-api-apps-that-run-their-own-ssh-server). `;`-separated `name=token` entries, one per app. Each token must be at least 32 characters and unique. Independent of `SSH_UPSTREAMS`. |
+| `APP_SIGNIN_CLIENTS` | optional | Apps that may sign a member in through their browser and take a session back: `name=uri;name=uri`. See [App sign-in](#app-sign-in-apps-that-are-not-a-browser). Unset, the `/auth/app` routes are not served. |
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | optional (Litestream backup only) | The write-only R2 credential. Consumed by the Litestream sidecar's `litestream.yml`, not by the proxy binary. Omit entirely if you're not running Litestream. See [off-host backup](#off-host-backup-optional-litestream--cloudflare-r2). |
 
 ---
@@ -846,6 +847,44 @@ Doing step 3 before step 2 locks every user out until the upstreams catch
 up, since certificates signed by the new CA would be rejected everywhere.
 
 ---
+
+## App sign-in: apps that are not a browser
+
+A desktop or phone app that shows a Forge site in a window of its own
+cannot run the Slack sign-in itself: Slack and Google refuse to sign anyone
+in from an embedded web view. Such an app sends the member to their own
+browser and takes the result back. forge-bbs's desktop app is the first.
+
+It is off until `APP_SIGNIN_CLIENTS` lists at least one app:
+
+```text
+APP_SIGNIN_CLIENTS=Forge BBS=forgebbs://signed-in
+```
+
+Entries are `name=uri`, separated by semicolons. The name is shown to the
+member. The URI is where the app is handed its one-time code; it must be in
+a scheme of the app's own (not `http` or `https`), and a code is never sent
+anywhere else.
+
+The exchange, on the auth host:
+
+| | |
+|---|---|
+| `GET /auth/app/start?redirect_uri=…&code_challenge=…&state=…` | Where the app sends the browser. `code_challenge` is the SHA-256, base64url without padding, of a random `code_verifier` the app keeps. A browser that is not signed in goes through the ordinary sign-in and comes back. A signed-in one is shown who it is signed in as and a Continue button. |
+| `POST /auth/app/start` | The button. Answers with a page that opens `redirect_uri?code=…&state=…`. The code lasts two minutes and is spent once. |
+| `POST /auth/app/token` | The app spending the code: a form with `code` and `code_verifier`. With `return_to` (a Forge site) the answer sets the session cookie and redirects there, for an app whose window is a web view and posts the form from it. Without it the answer is JSON, `{"session": "…", "expires_at": "…"}`, for an app that sends the cookie itself. Limited to 10 a minute per address. |
+
+This is OAuth's authorization code flow with PKCE (RFC 7636, RFC 8252), cut
+down to one proxy and one kind of session. What it rests on:
+
+- Only a listed `redirect_uri` is ever sent a code.
+- The code is useless without the verifier, which never leaves the app, so
+  another program that claims the same link scheme cannot spend it.
+- The member presses a button each time. A program on their computer could
+  otherwise run the exchange silently off the session in their browser.
+- The app gets a session of its own, an ordinary one: [force-logout](#force-logout)
+  ends it with the member's others, and signing out of the app or the
+  browser leaves the other signed in.
 
 ## Slack guest audit
 
