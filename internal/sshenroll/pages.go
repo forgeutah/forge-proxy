@@ -215,22 +215,54 @@ func statePanel(variant, title, status string, rows ...panelRow) string {
 	return b.String()
 }
 
-// startPage shows the offered fingerprint and the Slack sign-in button.
-func startPage(fingerprint, loginURL string) page {
+// confirmCSP is the page policy with the one form the confirmation needs.
+const confirmCSP = "default-src 'none'; " +
+	"style-src 'self' https://fonts.googleapis.com; " +
+	"font-src 'self' https://fonts.gstatic.com; " +
+	"img-src 'self' data:; " +
+	"frame-ancestors 'none'; " +
+	"base-uri 'none'; " +
+	"form-action 'self'"
+
+func keyWarnings() string {
+	return statePanel("", "Before you continue", "check",
+		panelRow{"info", "ℹ", "Check the fingerprint matches <code>ssh-keygen -lf ~/.ssh/id_ed25519.pub</code> on your laptop."},
+		panelRow{"warn", "!", "Only continue if you started this from your own terminal: whoever holds this key will be able to sign in as you."},
+	)
+}
+
+// startPage is the enrollment page for a visitor who is not signed in: the
+// fingerprint, and the way to the sign-in page.
+func startPage(fingerprint, signInURL string) page {
 	return page{
 		title:     "Register SSH key",
 		pillClass: "idle",
 		pillText:  "one-time link",
 		heading:   "Register your SSH key",
 		cursor:    true,
-		lede:      "You're about to link this SSH key to your Forge Utah Slack identity.",
-		body: fingerprintBlock(fingerprint) + "\n" +
-			statePanel("", "Before you continue", "check",
-				panelRow{"info", "ℹ", "Check the fingerprint matches <code>ssh-keygen -lf ~/.ssh/id_ed25519.pub</code> on your laptop."},
-				panelRow{"warn", "!", "Only continue if you started this from your own terminal: whoever holds this key will be able to sign in as you."},
-			) + "\n" +
-			`<a class="slack-btn" href="` + html.EscapeString(loginURL) + `">` + slackGlyphSVG + `<span>Continue with Slack</span></a>
-<p class="card-note">After sign-in, the key will be bound to your account.</p>`,
+		lede:      "You're about to link this SSH key to your Forge account. Sign in first.",
+		body: fingerprintBlock(fingerprint) + "\n" + keyWarnings() + "\n" +
+			`<a class="btn-primary" href="` + html.EscapeString(signInURL) + `">Sign in to register this key</a>
+<p class="card-note">You will come back to this page to confirm.</p>`,
+	}
+}
+
+// confirmPage is the enrollment page for a signed-in member: the
+// fingerprint, who they are signed in as, and the button that registers the
+// key to them.
+func confirmPage(fingerprint, member, action string) page {
+	return page{
+		title:     "Register SSH key",
+		pillClass: "idle",
+		pillText:  "one-time link",
+		heading:   "Register your SSH key",
+		cursor:    true,
+		lede:      "You're about to link this SSH key to <strong>" + html.EscapeString(member) + "</strong>.",
+		body: fingerprintBlock(fingerprint) + "\n" + keyWarnings() + "\n" +
+			`<form method="post" action="` + html.EscapeString(action) + `">
+<button class="btn-primary" type="submit">Register this key</button>
+</form>
+<p class="card-note">A terminal waiting on this link carries on by itself.</p>`,
 	}
 }
 

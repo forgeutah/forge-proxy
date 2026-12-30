@@ -47,12 +47,23 @@ func genClientSigner(t *testing.T) ssh.Signer {
 // --- Stub stores --------------------------------------------------------
 
 type stubKeyStore struct {
+	mu            sync.Mutex
 	byFingerprint map[string]*sshkey.Key
 	getErr        error
 	touched       []string
 }
 
+// register adds a key while the server is running, as the enrollment page
+// does.
+func (s *stubKeyStore) register(k *sshkey.Key) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byFingerprint[k.Fingerprint] = k
+}
+
 func (s *stubKeyStore) Get(_ context.Context, fp string) (*sshkey.Key, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
@@ -64,6 +75,8 @@ func (s *stubKeyStore) Get(_ context.Context, fp string) (*sshkey.Key, error) {
 }
 
 func (s *stubKeyStore) TouchLastUsed(_ context.Context, fp string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.touched = append(s.touched, fp)
 	return nil
 }
@@ -198,6 +211,10 @@ type harness struct {
 
 	// proxyProtocol turns on Config.ProxyProtocol for this harness.
 	proxyProtocol bool
+
+	// enrollWait is how long an unknown key's handshake waits for it to
+	// be registered. Zero means a moment.
+	enrollWait time.Duration
 }
 
 func startHarness(t *testing.T, opts ...func(*harness)) *harness {
@@ -243,6 +260,12 @@ func startHarness(t *testing.T, opts ...func(*harness)) *harness {
 		AuthHost:      "auth.test",
 	}
 	h.server = New(cfg, h.keys, h.users, h.tokens, h.forward, logger)
+	// Tests that are not about the wait should not sit through it.
+	h.server.enrollWait = h.enrollWait
+	if h.enrollWait == 0 {
+		h.server.enrollWait = 150 * time.Millisecond
+	}
+	h.server.enrollPoll = 20 * time.Millisecond
 	// The same wrapping Run applies to the listeners it binds.
 	ln = h.server.wrapListener(ln)
 
@@ -352,9 +375,10 @@ func TestServer_UnknownKey_TriggersEnrollmentChallenge(t *testing.T) {
 		instructionSeen string
 		challengeMu     sync.Mutex
 	)
+	// The link is in the first message; later ones are about the wait.
 	kbi := func(_, instruction string, _ []string, _ []bool) ([]string, error) {
 		challengeMu.Lock()
-		instructionSeen = instruction
+		instructionSeen += instruction
 		challengeMu.Unlock()
 		return nil, nil
 	}
@@ -368,7 +392,7 @@ func TestServer_UnknownKey_TriggersEnrollmentChallenge(t *testing.T) {
 	got := instructionSeen
 	challengeMu.Unlock()
 
-	if !strings.Contains(got, "Enroll") || !strings.Contains(got, "https://auth.test/ssh/enroll/") {
+	if !strings.Contains(got, "not registered") || !strings.Contains(got, "https://auth.test/ssh/enroll/") {
 		t.Errorf("instruction = %q, want enrollment URL", got)
 	}
 	if !strings.Contains(got, fp) {
@@ -574,5 +598,256 @@ func TestServer_AnyMemberUpstreamAdmitsAUserWithNoRoles(t *testing.T) {
 	}
 	if n := len(h.forward.snapshot()); n != 1 {
 		t.Fatalf("forwarder invoked %d times, want 1", n)
+	}
+}
+
+// --- Waiting on an enrollment --------------------------------------------
+
+// transcript collects what a client is shown during keyboard-interactive.
+type transcript struct {
+	mu   sync.Mutex
+	text string
+}
+
+func (tr *transcript) kbi(_, instruction string, _ []string, _ []bool) ([]string, error) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.text += instruction
+	return nil, nil
+}
+
+func (tr *transcript) String() string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.text
+}
+
+// dialWithKBI connects with one key and shows keyboard-interactive messages
+// to tr, as an ssh client at a terminal does.
+func dialWithKBI(h *harness, signer ssh.Signer, tr *transcript) (*ssh.Client, error) {
+	return ssh.Dial("tcp", h.listener.Addr().String(), &ssh.ClientConfig{
+		User:            "alice",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer), ssh.KeyboardInteractive(tr.kbi)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // test only
+		Timeout:         3 * time.Second,
+	})
+}
+
+// registerWhenAsked plays the member: once the server has minted a link for
+// the key, it "opens" it, which registers the key to user 42.
+func registerWhenAsked(t *testing.T, h *harness, fp, keyType string) {
+	t.Helper()
+	h.users.users[42] = &user.User{ID: 42, Email: "alice@example.com", Roles: []string{"ai-dev"}}
+	go func() {
+		for range 200 {
+			if minted, _, _ := h.tokens.lastMint(); minted == fp {
+				h.keys.register(&sshkey.Key{ID: 1, UserID: 42, Fingerprint: fp, KeyType: keyType})
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+}
+
+func waitForForward(h *harness) []*AuthenticatedConn {
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if calls := h.forward.snapshot(); len(calls) > 0 {
+			return calls
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return h.forward.snapshot()
+}
+
+// The connection that showed the link stays open and, once the member has
+// used the link, carries on: no second ssh command.
+func TestServer_UnknownKey_WaitsAndCarriesOnOnceRegistered(t *testing.T) {
+	h := startHarness(t, func(h *harness) { h.enrollWait = 5 * time.Second })
+	signer := genClientSigner(t)
+	fp := ssh.FingerprintSHA256(signer.PublicKey())
+	registerWhenAsked(t, h, fp, signer.PublicKey().Type())
+
+	tr := &transcript{}
+	client, err := dialWithKBI(h, signer, tr)
+	if err != nil {
+		t.Fatalf("Dial: %v\nshown: %s", err, tr)
+	}
+	_ = client.Close()
+
+	shown := tr.String()
+	for _, want := range []string{fp, "https://auth.test/ssh/enroll/", "Waiting here", "Key registered"} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("client was not shown %q; shown: %s", want, shown)
+		}
+	}
+	calls := waitForForward(h)
+	if len(calls) != 1 || calls[0].User == nil || calls[0].User.ID != 42 || calls[0].Fingerprint != fp {
+		t.Fatalf("forwarder calls = %+v, want one for user 42 with the key", calls)
+	}
+}
+
+// badSigner offers a real public key and signs with nonsense: a client that
+// names a key it does not hold.
+type badSigner struct{ ssh.Signer }
+
+func (b badSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	return b.Signer.Sign(rand, append([]byte("not what was asked"), data...))
+}
+
+// A public key is no secret. Someone who names a member's key without
+// holding it must not be able to wait for the member to register it and
+// then be signed in as them: no link, no wait, no session, even though the
+// key does get registered while they are connected.
+func TestServer_NamingAKeyWithoutHoldingItGetsNothing(t *testing.T) {
+	h := startHarness(t, func(h *harness) { h.enrollWait = 5 * time.Second })
+	signer := genClientSigner(t)
+	fp := ssh.FingerprintSHA256(signer.PublicKey())
+	h.users.users[42] = &user.User{ID: 42, Email: "alice@example.com", Roles: []string{"ai-dev"}}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		h.keys.register(&sshkey.Key{ID: 1, UserID: 42, Fingerprint: fp, KeyType: signer.PublicKey().Type()})
+	}()
+
+	tr := &transcript{}
+	client, err := dialWithKBI(h, badSigner{signer}, tr)
+	if err == nil {
+		_ = client.Close()
+		t.Fatal("a client that cannot sign with the key was admitted")
+	}
+	time.Sleep(150 * time.Millisecond) // past the registration
+	if minted, _, _ := h.tokens.lastMint(); minted != "" {
+		t.Errorf("an enrollment link was made for %s, a key the client never signed with", minted)
+	}
+	if shown := tr.String(); shown != "" {
+		t.Errorf("client was shown %q, want nothing", shown)
+	}
+	if calls := h.forward.snapshot(); len(calls) != 0 {
+		t.Errorf("forwarder calls = %d, want 0", len(calls))
+	}
+}
+
+// fakeMeta is the little of a handshake the callbacks read.
+type fakeMeta struct{ ssh.ConnMetadata }
+
+func (fakeMeta) SessionID() []byte    { return []byte("session-1") }
+func (fakeMeta) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+
+// The same at the level of the callbacks: a key that was only asked about
+// leaves nothing behind for keyboard-interactive to enroll, and the
+// Permissions it got name no member.
+func TestServer_QueryAloneLeavesNothingToEnroll(t *testing.T) {
+	h := startHarness(t)
+	key := genClientSigner(t).PublicKey()
+
+	perms, err := h.server.publicKeyCallback(fakeMeta{}, key)
+	if err != nil {
+		t.Fatalf("query for an unregistered key: %v", err)
+	}
+	if perms.Extensions[extUserID] != "" || perms.Extensions[extFingerprint] != "" {
+		t.Fatalf("an unregistered key's Permissions name a member: %+v", perms.Extensions)
+	}
+	asked := false
+	_, err = h.server.keyboardInteractiveCallback(fakeMeta{}, func(string, string, []string, []bool) ([]string, error) {
+		asked = true
+		return nil, nil
+	})
+	if err == nil || asked {
+		t.Errorf("keyboard-interactive after a query alone: err = %v, challenged = %v", err, asked)
+	}
+	if minted, _, _ := h.tokens.lastMint(); minted != "" {
+		t.Error("a link was minted")
+	}
+
+	// Signed with, the same key is refused and remembered.
+	if _, err := h.server.verifiedPublicKeyCallback(fakeMeta{}, key, perms, ""); !errors.Is(err, errUnregistered) {
+		t.Fatalf("verified unregistered key: err = %v, want the refusal", err)
+	}
+	if _, ok := h.server.pending.Load("session-1"); !ok {
+		t.Error("a key the client signed with was not remembered")
+	}
+}
+
+func TestServer_WaitRunsOut(t *testing.T) {
+	h := startHarness(t, func(h *harness) { h.enrollWait = 100 * time.Millisecond })
+	tr := &transcript{}
+	start := time.Now()
+	if client, err := dialWithKBI(h, genClientSigner(t), tr); err == nil {
+		_ = client.Close()
+		t.Fatal("admitted with a key nobody registered")
+	}
+	if !strings.Contains(tr.String(), "Still not registered") {
+		t.Errorf("shown: %s", tr)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Errorf("took %s, want about the wait", time.Since(start))
+	}
+}
+
+// Past the cap for one client address the link is still given, and the
+// connection ends at once as it used to: unauthenticated clients cannot pile
+// up open handshakes.
+func TestServer_WaitIsCappedPerClient(t *testing.T) {
+	h := startHarness(t, func(h *harness) { h.enrollWait = time.Minute })
+	h.server.waitMu.Lock()
+	h.server.waitersByHost["127.0.0.1"] = maxEnrollWaitersHost
+	h.server.waitMu.Unlock()
+
+	tr := &transcript{}
+	start := time.Now()
+	if client, err := dialWithKBI(h, genClientSigner(t), tr); err == nil {
+		_ = client.Close()
+		t.Fatal("admitted")
+	}
+	shown := tr.String()
+	if !strings.Contains(shown, "https://auth.test/ssh/enroll/") || !strings.Contains(shown, "run your ssh command again") || strings.Contains(shown, "Waiting here") {
+		t.Errorf("shown: %s", shown)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Errorf("took %s: it waited", time.Since(start))
+	}
+}
+
+// A place is given back when its handshake ends, however it ends.
+func TestServer_WaitersAreReleased(t *testing.T) {
+	h := startHarness(t, func(h *harness) { h.enrollWait = 50 * time.Millisecond })
+	for range 3 {
+		_, _ = dialWithKBI(h, genClientSigner(t), &transcript{})
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		h.server.waitMu.Lock()
+		n, hosts := h.server.waiters, len(h.server.waitersByHost)
+		h.server.waitMu.Unlock()
+		if n == 0 && hosts == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Error("waiters were not released")
+}
+
+// Shutdown does not wait out handshakes that are waiting on a member.
+func TestServer_ShutdownReleasesWaitingHandshakes(t *testing.T) {
+	h := startHarness(t, func(h *harness) { h.enrollWait = time.Minute })
+	tr := &transcript{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = dialWithKBI(h, genClientSigner(t), tr)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(tr.String(), "Waiting here") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := h.server.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the waiting client was not released")
 	}
 }
