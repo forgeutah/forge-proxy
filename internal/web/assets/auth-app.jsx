@@ -96,6 +96,8 @@ function AuthApp() {
     countdown: 0,
     startConnecting,
     linkkeys: !!(me && me.linkkeys_sign_in),
+    // The LinkKeys account this browser last signed in with, if any.
+    account: (me && me.linkkeys_account) || '',
     linkkeysDomain: me ? me.linkkeys_domain : '',
     returnTo,
     // The server sends a mistyped LinkKeys account back here.

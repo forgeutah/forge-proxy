@@ -1038,6 +1038,14 @@ What the member is, afterwards:
 A new session starts out holding the human decision the sign-in earned, so
 `human` apps open without a second trip.
 
+The sign-in page remembers the account a browser last signed in with and
+starts the box out holding it. Only a sign-in that worked is remembered.
+The account is kept for a year in a cookie, `__Host-forge_lk_account`, that
+only the auth host receives and no script can read; the page gets the name
+from `/auth/me`. Signing out does not forget it, so on a shared computer the
+next person sees the last one's account name in the box. The name gets
+nobody in.
+
 Things to know before turning it on:
 
 - **The vouching is checked at sign-in**, as Slack membership is. Apps

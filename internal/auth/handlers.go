@@ -39,6 +39,10 @@ type Handler struct {
 	// LinkKeysSignIn tells the sign-in page, through /auth/me, to offer
 	// signing in with LinkKeys. Set before serving.
 	LinkKeysSignIn bool
+	// LinkKeysAccount reads the LinkKeys account the browser last signed
+	// in with, for the sign-in page to put back in its box. Nil when
+	// LinkKeys sign-in is off. Set before serving.
+	LinkKeysAccount func(*http.Request) string
 	// LinkKeysDomain is the LinkKeys domain most members' accounts are
 	// at, which the page shows as the example of what to type.
 	LinkKeysDomain string
@@ -96,6 +100,9 @@ type meResponse struct {
 	// LinkKeysSignIn is true when a person may sign in with LinkKeys
 	// instead of Slack; the page then shows the form for it.
 	LinkKeysSignIn bool `json:"linkkeys_sign_in,omitempty"`
+	// LinkKeysAccount is the account this browser last signed in with,
+	// for the form's box to start with. Empty when there is none.
+	LinkKeysAccount string `json:"linkkeys_account,omitempty"`
 	// LinkKeysDomain, with LinkKeysSignIn, is the domain to show as the
 	// example account: name@<domain>.
 	LinkKeysDomain string `json:"linkkeys_domain,omitempty"`
@@ -132,6 +139,9 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 	resp := meResponse{SignedIn: false, Build: buildinfo.Get(), LinkKeysSignIn: h.LinkKeysSignIn}
 	if h.LinkKeysSignIn {
 		resp.LinkKeysDomain = h.LinkKeysDomain
+		if h.LinkKeysAccount != nil {
+			resp.LinkKeysAccount = h.LinkKeysAccount(r)
+		}
 	}
 
 	id, ok := session.Read(r)
