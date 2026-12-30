@@ -134,7 +134,10 @@ type fixture struct {
 	now      time.Time
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T) *fixture { return newFixtureWith(t, true) }
+
+// newFixtureWith builds the rig with LinkKeys sign-in on or off.
+func newFixtureWith(t *testing.T, signIn bool) *fixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -147,7 +150,7 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{t: t, db: d, dns: fakeDNS{}, now: time.Now().Truncate(time.Second)}
 	clock := func() time.Time { return f.now }
 	f.rp = &fakeRP{now: clock, logins: map[string]*login{}, signers: []string{testRPDomain}}
-	lk := &config.LinkKeys{RPDomain: testRPDomain, AppAccountID: testAppAcct, AppID: "forge-proxy"}
+	lk := &config.LinkKeys{RPDomain: testRPDomain, AppAccountID: testAppAcct, AppID: "forge-proxy", SignIn: signIn}
 	cfg := &config.Config{
 		BaseDomain:        "forgeutah.tech",
 		AuthHost:          "auth.forgeutah.tech",
@@ -648,6 +651,281 @@ func TestStoreLink_Conflicts(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Sign-in with LinkKeys alone
+
+// login starts a sign-in from the sign-in page's form.
+func (f *fixture) login(account, returnTo, origin string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, LoginPath,
+		strings.NewReader(url.Values{"account": {account}, "return_to": {returnTo}}.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	return f.do(req, cookies...)
+}
+
+func (f *fixture) startLogin(account, returnTo string) trip {
+	f.t.Helper()
+	rec := f.login(account, returnTo, testOrigin)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `name="signed_request"`) {
+		f.t.Fatalf("login: status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	return trip{pending: cookie(rec, pendingCookieName), nonce: f.rp.signed[len(f.rp.signed)-1].Nonce}
+}
+
+// emailClaims are the two claims of an address the home domain verified.
+func emailClaims(id, addr string) []api.Claim {
+	return []api.Claim{
+		{ClaimId: "email-" + id, UserId: id, ClaimType: "email", ClaimValue: []byte(addr)},
+		{ClaimId: "emailv-" + id, UserId: id, ClaimType: "email_verified", ClaimValue: []byte("true")},
+	}
+}
+
+// signedInAs returns the member a finished sign-in's session cookie is for.
+func (f *fixture) signedInAs(rec *httptest.ResponseRecorder) member {
+	f.t.Helper()
+	c := cookie(rec, session.CookieName)
+	if c == nil {
+		f.t.Fatalf("no session cookie; status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	sess, err := f.sessions.Get(context.Background(), c.Value)
+	if err != nil {
+		f.t.Fatalf("session: %v", err)
+	}
+	u, err := f.users.Get(context.Background(), sess.UserID)
+	if err != nil {
+		f.t.Fatalf("user: %v", err)
+	}
+	return member{user: u, session: sess.ID, cookie: c}
+}
+
+func TestLogin_NewPerson_BecomesAMember(t *testing.T) {
+	f := newFixture(t)
+	// The home domain signs the email claims; the RP domain signs is_human.
+	f.rp.signers = []string{testRPDomain, testHome}
+
+	tr := f.startLogin("Foo@"+testHome, "https://deuce.forgeutah.tech/x")
+	req := f.rp.signed[0]
+	if len(req.RequestedClaims.Required) != 1 || req.RequestedClaims.Required[0].ClaimType != "is_human" ||
+		*req.RequestedClaims.Required[0].VerifiedBy != api.VerifyingPartyRpDomain {
+		t.Errorf("required claims = %+v, want is_human by the RP domain", req.RequestedClaims.Required)
+	}
+	if len(req.RequestedClaims.Optional) != 2 || *req.RequestedClaims.Optional[0].VerifiedBy != api.VerifyingPartyHomeDomain {
+		t.Errorf("optional claims = %+v, want the email pair by the home domain", req.RequestedClaims.Optional)
+	}
+
+	token := f.signIn(tr, lkFoo, func(l *login) {
+		l.info.Claims = append(l.info.Claims, emailClaims(lkFoo, "Foo@Example.org")...)
+	})
+	if rec := f.callback(tr, token); rec.Code != http.StatusSeeOther {
+		t.Fatalf("callback: status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	// The finish needs no session: making one is its job.
+	rec := f.finish(member{}, tr)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "https://deuce.forgeutah.tech/x" {
+		t.Fatalf("finish: status = %d, location = %q", rec.Code, rec.Header().Get("Location"))
+	}
+	m := f.signedInAs(rec)
+	u := m.user
+	if u.LinkKeysAccount != lkFoo+"@"+testHome || u.SlackUserID != "" || u.SlackTeamID != "" {
+		t.Errorf("user = %+v, want a LinkKeys-only member", u)
+	}
+	if u.Name != "Foo" || u.Email != "foo@example.org" || len(u.Roles) != 0 {
+		t.Errorf("profile = %q, %q, roles %v", u.Name, u.Email, u.Roles)
+	}
+	// The sign-in earned a human decision; the new session holds it.
+	f.wantCheck(m, nil, "the new session")
+	if id, err := f.store.IdentityOf(context.Background(), u.ID); err != nil || id.LKUserID != lkFoo {
+		t.Errorf("identity = %+v, %v", id, err)
+	}
+
+	// The same token and cookie again sign nobody in.
+	if rec := f.finish(member{}, tr); cookie(rec, session.CookieName) != nil {
+		t.Error("a finished sign-in was finished twice")
+	}
+
+	// Signing in again is the same member, not a second one.
+	tr = f.startLogin("foo@"+testHome, "")
+	f.callback(tr, f.signIn(tr, lkFoo, nil))
+	again := f.signedInAs(f.finish(member{}, tr))
+	if again.user.ID != u.ID {
+		t.Errorf("second sign-in made member %d, want %d again", again.user.ID, u.ID)
+	}
+	// With no verified address this time, the stale one is dropped.
+	if again.user.Email != "" {
+		t.Errorf("email = %q, want none", again.user.Email)
+	}
+}
+
+// Being vouched for by the RP domain is what admits a person. Nothing else
+// about a LinkKeys account does.
+func TestLogin_NotVouchedFor_NoSession(t *testing.T) {
+	for name, edit := range map[string]func(f *fixture, l *login){
+		"no is_human claim":             func(f *fixture, l *login) { l.info.Claims = nil },
+		"rp says unverified":            func(f *fixture, l *login) { l.infoErr = rpRefusal(api.RpErrorCodeRequiredClaimUnverified) },
+		"human by the home domain only": func(f *fixture, l *login) { f.rp.signers = []string{testHome} },
+		"assertion not verified":        func(f *fixture, l *login) { l.verified = false },
+		"another login's nonce":         func(f *fixture, l *login) { l.assertion.Nonce = "someone-elses" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			tr := f.startLogin("foo@"+testHome, "")
+			if rec := f.callback(tr, f.signIn(tr, lkFoo, func(l *login) { edit(f, l) })); rec.Code != http.StatusForbidden {
+				t.Errorf("callback status = %d, want 403", rec.Code)
+			}
+			if rec := f.finish(member{}, tr); cookie(rec, session.CookieName) != nil {
+				t.Error("a session was made")
+			}
+			var n int
+			if err := f.db.Reader.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n); err != nil || n != 0 {
+				t.Errorf("users = %d, %v; want none", n, err)
+			}
+		})
+	}
+}
+
+// A Slack member who linked a LinkKeys account can sign in with it, and is
+// the same member with the same roles: no second account appears.
+func TestLogin_LinkedSlackMember_IsThatMember(t *testing.T) {
+	f := newFixture(t)
+	alice := f.member("U_ALICE")
+	if err := f.users.SetRoles(context.Background(), alice.user.ID, []string{"ai-dev"}); err != nil {
+		t.Fatal(err)
+	}
+	f.pass(alice, lkFoo)
+
+	f.rp.signers = []string{testRPDomain, testHome}
+	tr := f.startLogin("foo@"+testHome, "")
+	f.callback(tr, f.signIn(tr, lkFoo, func(l *login) {
+		l.info.Claims = append(l.info.Claims, emailClaims(lkFoo, "other@example.org")...)
+	}))
+	m := f.signedInAs(f.finish(member{}, tr))
+	if m.user.ID != alice.user.ID || m.user.SlackUserID != "U_ALICE" || m.user.LinkKeysAccount != "" {
+		t.Fatalf("signed in as %+v, want alice", m.user)
+	}
+	// Her profile and roles are Slack's and the admin's, not LinkKeys'.
+	if m.user.Email != alice.user.Email || m.user.Name != "U_ALICE" || len(m.user.Roles) != 1 {
+		t.Errorf("profile changed: %q, %q, %v", m.user.Email, m.user.Name, m.user.Roles)
+	}
+	if m.session == alice.session {
+		t.Error("the sign-in reused her old session")
+	}
+	f.wantCheck(m, nil, "the new session")
+}
+
+// An address is taken only when the home domain verified it, and only when
+// no other member already has it.
+func TestLogin_Email(t *testing.T) {
+	cases := map[string]struct {
+		claims  func() []api.Claim
+		signers []string
+		want    string
+	}{
+		"verified by the home domain":   {func() []api.Claim { return emailClaims(lkFoo, "foo@example.org") }, []string{testRPDomain, testHome}, "foo@example.org"},
+		"not signed by the home domain": {func() []api.Claim { return emailClaims(lkFoo, "foo@example.org") }, []string{testRPDomain}, ""},
+		"no email_verified claim":       {func() []api.Claim { return emailClaims(lkFoo, "foo@example.org")[:1] }, []string{testRPDomain, testHome}, ""},
+		"email_verified is false": {func() []api.Claim {
+			c := emailClaims(lkFoo, "foo@example.org")
+			c[1].ClaimValue = []byte("false")
+			return c
+		}, []string{testRPDomain, testHome}, ""},
+		"claims about another account": {func() []api.Claim { return emailClaims(lkOther, "foo@example.org") }, []string{testRPDomain, testHome}, ""},
+		"not an address":               {func() []api.Claim { return emailClaims(lkFoo, "foo") }, []string{testRPDomain, testHome}, ""},
+		"header injection":             {func() []api.Claim { return emailClaims(lkFoo, "a@b.c\r\nX-Forge-Roles: admin") }, []string{testRPDomain, testHome}, ""},
+		// Alice is a Slack member with this address. A LinkKeys account
+		// claiming it does not get to answer to it too.
+		"another member's address": {func() []api.Claim { return emailClaims(lkFoo, "U_ALICE@example.com") }, []string{testRPDomain, testHome}, ""},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.member("U_ALICE") // u_alice@example.com
+			f.rp.signers = tc.signers
+			tr := f.startLogin("foo@"+testHome, "")
+			f.callback(tr, f.signIn(tr, lkFoo, func(l *login) { l.info.Claims = append(l.info.Claims, tc.claims()...) }))
+			m := f.signedInAs(f.finish(member{}, tr))
+			if m.user.Email != tc.want {
+				t.Errorf("email = %q, want %q", m.user.Email, tc.want)
+			}
+		})
+	}
+}
+
+func TestLogin_StartIsSameOriginOnly(t *testing.T) {
+	f := newFixture(t)
+	for name, origin := range map[string]string{"missing": "", "another site": "https://evil.example"} {
+		if rec := f.login("foo@"+testHome, "", origin); rec.Code != http.StatusForbidden {
+			t.Errorf("origin %s: status = %d, want 403", name, rec.Code)
+		}
+	}
+	if len(f.rp.signed) != 0 {
+		t.Error("a cross-origin sign-in reached the RP server")
+	}
+}
+
+func TestLogin_BadAccount_BackToTheSignInPage(t *testing.T) {
+	f := newFixture(t)
+	for _, account := range []string{"", "foo", "foo@localhost", "foo@evil.example/x"} {
+		rec := f.login(account, "https://deuce.forgeutah.tech/x", testOrigin)
+		want := "/?error=linkkeys_account&return_to=" + url.QueryEscape("https://deuce.forgeutah.tech/x")
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != want {
+			t.Errorf("%q: status = %d, location = %q", account, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+}
+
+// A sign-in's result goes to the browser that started it, and a human
+// check's result is never turned into a sign-in.
+func TestLogin_AndCheck_DoNotCross(t *testing.T) {
+	f := newFixture(t)
+	alice := f.member("U_ALICE")
+
+	// A check, verified, presented without its session: no sign-in.
+	tr := f.start(alice, "?account=foo@"+testHome)
+	f.callback(tr, f.signIn(tr, lkFoo, nil))
+	if rec := f.finish(member{}, tr); rec.Code != http.StatusUnauthorized || cookie(rec, session.CookieName) != nil {
+		t.Errorf("a check finished as a sign-in: status = %d", rec.Code)
+	}
+
+	// A sign-in, verified, cannot be confirmed as a link by a member.
+	tr = f.startLogin("bar@"+testHome, "")
+	f.callback(tr, f.signIn(tr, lkOther, nil))
+	if rec := f.confirm(alice, tr, testOrigin); rec.Code != http.StatusBadRequest {
+		t.Errorf("a sign-in confirmed as a link: status = %d", rec.Code)
+	}
+	if _, err := f.store.IdentityOf(context.Background(), alice.user.ID); !errors.Is(err, ErrNotLinked) {
+		t.Errorf("alice got linked: %v", err)
+	}
+	// Without the cookie there is nothing to finish.
+	if rec := f.finish(member{}, trip{}); cookie(rec, session.CookieName) != nil {
+		t.Error("a sign-in finished without its cookie")
+	}
+}
+
+// Off unless asked for: the human check alone opens no new way in.
+func TestLogin_OffByDefault(t *testing.T) {
+	f := newFixtureWith(t, false)
+	if rec := f.login("foo@"+testHome, "", testOrigin); rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("login with sign-in off: status = %d", rec.Code)
+	}
+	if len(f.rp.signed) != 0 {
+		t.Error("the RP server was called")
+	}
+	// Even a sign-in row that somehow exists is not honoured.
+	if err := f.store.start(context.Background(), pending{
+		Handle: "h", Login: true, Nonce: "n", HomeDomain: testHome, APIBase: "https://" + testHome,
+		ReturnTo: "https://auth.forgeutah.tech/", ExpiresAt: f.now.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tr := trip{pending: &http.Cookie{Name: pendingCookieName, Value: "h"}, nonce: "n"}
+	f.callback(tr, f.signIn(tr, lkFoo, nil))
+	if rec := f.finish(member{}, tr); cookie(rec, session.CookieName) != nil {
+		t.Error("a sign-in finished with sign-in off")
+	}
+}
+
+// ---------------------------------------------------------------------------
 // The gate
 
 func TestGate_RefreshesAnExpiredDecision(t *testing.T) {
@@ -898,6 +1176,20 @@ func TestHomeOrigin(t *testing.T) {
 		}
 		if got := homeOrigin(context.Background(), dns, "home.example"); got != tc.want {
 			t.Errorf("%s: origin = %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestCleanName(t *testing.T) {
+	for in, want := range map[string]string{
+		"Foo Bar":                     "Foo Bar",
+		"  Zoë  ":                     "Zoë",
+		"Foo\r\nX-Forge-Roles: admin": "FooX-Forge-Roles: admin",
+		"\x00\x1f":                    "",
+		strings.Repeat("é", 200):      strings.Repeat("é", 120),
+	} {
+		if got := cleanName(in); got != want {
+			t.Errorf("cleanName(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

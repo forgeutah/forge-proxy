@@ -870,6 +870,24 @@ func TestMe_NoCookie_ReturnsSignedOut(t *testing.T) {
 	}
 }
 
+// The sign-in page learns from /auth/me whether to offer LinkKeys, and is
+// told nothing about it when it is off.
+func TestMe_LinkKeysSignInFlag(t *testing.T) {
+	f := newFixture(t)
+	get := func() string {
+		rec := httptest.NewRecorder()
+		f.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/auth/me", nil))
+		return rec.Body.String()
+	}
+	if body := get(); strings.Contains(body, "linkkeys_sign_in") {
+		t.Errorf("off: body mentions it: %s", body)
+	}
+	f.handler.LinkKeysSignIn = true
+	if body := get(); !strings.Contains(body, `"linkkeys_sign_in":true`) {
+		t.Errorf("on: body = %s", body)
+	}
+}
+
 func TestMe_ExpiredSession_ReturnsSignedOut(t *testing.T) {
 	f := newFixture(t)
 	// Seed an expired session row directly; the store reports ErrExpired

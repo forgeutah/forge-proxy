@@ -72,12 +72,12 @@ no separate auth, no session cookies, no token exchange.
 | `X-Forge-Proxy-Secret` | string | `9f3a…` (hex) | Validate this first; reject the request if missing or wrong. Compare in constant time. |
 | `X-Forge-Contract-Version` | int | `1` | Bumped on a breaking change to this table. Apps may pin a major version. |
 | `X-Forge-User-Id` | int | `42` | Stable integer primary key. Survives email and Slack workspace changes. Use this as the foreign key in your DB, not the email. |
-| `X-Forge-Email` | string | `alice@example.com` | Slack-verified. Refreshed on every sign-in. |
+| `X-Forge-Email` | string | `alice@example.com` | Slack-verified. Refreshed on every sign-in. For a member who signed in with LinkKeys alone it is the address their LinkKeys home domain verified, and empty when there is none. |
 | `X-Forge-Name` | string | `Alice` or `UTF-8''Al%C3%ADce` | Display name. Pure-ASCII passes through verbatim. Non-ASCII (emoji, accents) is RFC 8187 encoded as `UTF-8''<percent-encoded>`. Most apps can display either form as-is; if you need to decode, the standard "strip the `UTF-8''` prefix and percent-decode" pipeline works. |
 | `X-Forge-Avatar` | URL | `https://avatars.slack-edge.com/…` | Slack profile image. Safe to render directly. |
 | `X-Forge-Roles` | csv | `admin,founder` | Comma-separated. Empty string means no roles. Roles are user-defined — managed via `forge-proxy admin set-roles`. Treat as opaque tags and define your own authorization rules on top. The proxy may also refuse before your app is reached if its `UPSTREAMS` entry declares required roles (see [restricting an app by role](#restricting-an-app-by-role)) — that gate is additive, so keep enforcing your own rules regardless. |
-| `X-Forge-Slack-User-Id` | string | `U0R7G…` | The Slack user ID. Useful if you call the Slack API on the user's behalf. |
-| `X-Forge-Slack-Team-Id` | string | `T0R7G…` | The Slack workspace ID. The proxy already enforces a single configured workspace, but apps can double-check. |
+| `X-Forge-Slack-User-Id` | string | `U0R7G…` | The Slack user ID. Useful if you call the Slack API on the user's behalf. Empty for a member who [signed in with LinkKeys alone](#signing-in-with-linkkeys-alone). |
+| `X-Forge-Slack-Team-Id` | string | `T0R7G…` | The Slack workspace ID. The proxy already enforces a single configured workspace, but apps can double-check. Empty for a member who signed in with LinkKeys alone, so an app that insists on it turns those members away. |
 
 ### Validating in your app
 
@@ -394,6 +394,7 @@ curl https://auth.forgeutah.tech/readyz
 | `SSH_SERVICE_TOKENS` | optional | Enables the [SSH service API](#ssh-service-api-apps-that-run-their-own-ssh-server). `;`-separated `name=token` entries, one per app. Each token must be at least 32 characters and unique. Independent of `SSH_UPSTREAMS`. |
 | `APP_SIGNIN_CLIENTS` | optional | Apps that may sign a member in through their browser and take a session back: `name=uri;name=uri`. See [App sign-in](#app-sign-in-apps-that-are-not-a-browser). Unset, the `/auth/app` routes are not served. |
 | `LINKKEYS_RP_ADDR`, `LINKKEYS_RP_DOMAIN`, `LINKKEYS_RP_FINGERPRINTS`, `LINKKEYS_RP_API_KEY`, `LINKKEYS_APP_ACCOUNT_ID`, `LINKKEYS_APP_ID` | optional, all six together | Enable the [LinkKeys human check](#linkkeys-human-check). `LINKKEYS_RP_ADDR` switches it on and makes the rest required. An `UPSTREAMS` entry with `\|human` is a startup failure without them. |
+| `LINKKEYS_SIGN_IN` | optional | Set to `1` to let people [sign in with LinkKeys alone](#signing-in-with-linkkeys-alone), with no Slack account. Needs the six variables above. |
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | optional (Litestream backup only) | The write-only R2 credential. Consumed by the Litestream sidecar's `litestream.yml`, not by the proxy binary. Omit entirely if you're not running Litestream. See [off-host backup](#off-host-backup-optional-litestream--cloudflare-r2). |
 
 ---
@@ -991,6 +992,53 @@ Forge's domain.
 The check covers HTTP requests only. It cannot end a connection that is
 already open (a WebSocket, a long download), and it does not apply to the
 [SSH proxy](#ssh-proxy) or to [app sign-in](#app-sign-in-apps-that-are-not-a-browser).
+
+### Signing in with LinkKeys alone
+
+By default LinkKeys is only the extra check above, and Slack is the only
+way to get a session. Set `LINKKEYS_SIGN_IN=1` and the sign-in page also
+offers **Continue with LinkKeys**: a person enters their LinkKeys account
+as `name@domain`, signs in at their home domain, and comes back signed in.
+No Slack account is involved.
+
+Who gets in is decided by the same thing as the human check: Forge's
+LinkKeys domain must vouch for the account as human. Being in the Slack
+workspace admits a person on the Slack path; a path from one of Forge's
+seeds admits them on this one. A LinkKeys account that nobody Forge trusts
+has vouched for gets no session, whatever its home domain says about it.
+
+What the member is, afterwards:
+
+- **Someone who linked this account for the human check** signs in as that
+  same member: same ID, roles and Slack profile.
+- **Anyone else** becomes a new member, known by the LinkKeys account alone.
+  They start with no roles. `X-Forge-Name` is the display name their home
+  domain gave. `X-Forge-Email` is the address that domain verified, left
+  empty if it verified none or if another member already has that address.
+  `X-Forge-Slack-User-Id`, `X-Forge-Slack-Team-Id` and `X-Forge-Avatar` are
+  empty. Check that each upstream app copes with that before turning this
+  on: forge-bbs, for one, refuses everyone without the team ID when its own
+  `SlackTeamID` setting is on.
+
+A new session starts out holding the human decision the sign-in earned, so
+`human` apps open without a second trip.
+
+Things to know before turning it on:
+
+- **The vouching is checked at sign-in**, as Slack membership is. Apps
+  without `human` stay open to the member until the session ends, even if
+  Forge excludes them from the graph the next minute. To cut someone off:
+  exclude them on Forge's LinkKeys domain, which stops new sign-ins and
+  `human` apps, then `forge-proxy admin force-logout`.
+- **The same person can end up as two members**, one from each way in, if
+  they sign in with LinkKeys first and Slack later, or use Slack without
+  ever linking. The two are not merged. Linking from a Slack session first
+  (open any `human` app) avoids it.
+- **The admin commands take a member's ID** wherever they take an email
+  (`forge-proxy admin set-roles 57 ai-dev`), since a member from this path
+  may have no email on file. `list-users` shows the ID.
+- **The email is only as good as the home domain.** It is what that
+  domain says it verified. Keep using `X-Forge-User-Id` as the key.
 
 ### Changing a member's linked account
 

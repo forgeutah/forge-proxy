@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,7 +59,9 @@ type OIDCClaims struct {
 // columns); we convert at the boundary so the rest of the application
 // works in time.Time.
 type User struct {
-	ID          int64
+	ID int64
+	// SlackUserID is empty for a member who has only ever signed in with
+	// LinkKeys; LinkKeysAccount is then set instead.
 	SlackUserID string
 	SlackTeamID string
 	Email       string
@@ -67,6 +70,28 @@ type User struct {
 	Roles       []string
 	CreatedAt   time.Time
 	LastLoginAt time.Time
+
+	// LinkKeysAccount, UUID@domain, is set for a member the proxy first
+	// met through a LinkKeys sign-in and who has no Slack identity here.
+	// A Slack member who later linked a LinkKeys account does not have it
+	// set: that link lives with the human check (internal/linkkeys).
+	LinkKeysAccount string
+}
+
+// linkKeysKeyPrefix marks the slack_user_id of a member who has no Slack
+// identity. The column is NOT NULL UNIQUE and is every member's external
+// key, so such a row keeps its LinkKeys account there, behind this prefix.
+// A Slack user ID is letters and digits and can never contain the colon.
+// Making the column nullable instead would mean rebuilding the table every
+// other table points at, on the one database that fronts every Forge app.
+const linkKeysKeyPrefix = "linkkeys:"
+
+// normalize moves a LinkKeys key out of SlackUserID, so that nothing outside
+// this package ever sees one where a Slack ID is expected.
+func (u *User) normalize() {
+	if account, ok := strings.CutPrefix(u.SlackUserID, linkKeysKeyPrefix); ok {
+		u.SlackUserID, u.LinkKeysAccount = "", account
+	}
 }
 
 // Store owns the users table. It exposes lookup by id / Slack id,
@@ -192,6 +217,82 @@ func (s *Store) UpsertFromOIDC(ctx context.Context, claims OIDCClaims) (*User, e
 	return u, nil
 }
 
+// UpsertFromLinkKeys inserts or refreshes the row of a member who signs in
+// with LinkKeys alone. account is their permanent LinkKeys name,
+// UUID@domain, and is the row's key. Name and email are refreshed on every
+// sign-in, as a Slack sign-in refreshes them; roles are never touched.
+//
+// The email is stored only when it is free. An address another member's row
+// already carries is left out, so that two rows never answer to one address:
+// the admin CLI finds members by email, and so may an upstream app.
+func (s *Store) UpsertFromLinkKeys(ctx context.Context, account, name, email string) (*User, error) {
+	if account == "" {
+		return nil, errors.New("user: empty LinkKeys account")
+	}
+	key := linkKeysKeyPrefix + account
+	now := s.now().UTC().Unix()
+	err := s.db.WithWriteTx(ctx, func(tx db.Tx) error {
+		if email != "" {
+			var taken int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE LOWER(email) = LOWER(?) AND slack_user_id != ?`,
+				email, key).Scan(&taken); err != nil {
+				return fmt.Errorf("user: select email: %w", err)
+			}
+			if taken > 0 {
+				email = ""
+			}
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO users (slack_user_id, slack_team_id, email, name, avatar_url, roles, created_at, last_login_at)
+			VALUES (?, '', ?, ?, '', '', ?, ?)
+			ON CONFLICT (slack_user_id) DO UPDATE SET
+				email = excluded.email, name = excluded.name, last_login_at = excluded.last_login_at
+		`, key, email, name, now, now)
+		if err != nil {
+			return fmt.Errorf("user: upsert: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.queryOne(ctx, `
+		SELECT id, slack_user_id, slack_team_id, email, name, avatar_url, roles, created_at, last_login_at
+		FROM users
+		WHERE slack_user_id = ?
+	`, key)
+}
+
+// TouchLastLogin stamps last_login_at for a sign-in that brings no profile
+// with it: a Slack member signing in with the LinkKeys account they linked.
+// Everything else on the row stays as their last Slack sign-in left it.
+// Returns ErrNotFound when no row exists.
+func (s *Store) TouchLastLogin(ctx context.Context, id int64) error {
+	now := s.now().UTC().Unix()
+	return s.db.WithWriteTx(ctx, func(tx db.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE users SET last_login_at = ? WHERE id = ?`, now, id)
+		if err != nil {
+			return fmt.Errorf("user: update last login: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+// Lookup finds the member an operator named: by id when ref is a number, by
+// email otherwise. A member who signed in with LinkKeys alone may have no
+// email on file, and the id is then the only handle.
+func (s *Store) Lookup(ctx context.Context, ref string) (*User, error) {
+	ref = strings.TrimSpace(ref)
+	if id, err := strconv.ParseInt(ref, 10, 64); err == nil && id > 0 {
+		return s.Get(ctx, id)
+	}
+	return s.GetByEmail(ctx, ref)
+}
+
 // Get fetches the user with the given id via the reader pool. Returns
 // ErrNotFound (not a wrapped sql.ErrNoRows) when no row exists — callers
 // branch on the sentinel.
@@ -240,6 +341,7 @@ func (s *Store) queryOne(ctx context.Context, query string, arg any) (*User, err
 	u.Roles = roles
 	u.CreatedAt = time.Unix(createdAtSec, 0).UTC()
 	u.LastLoginAt = time.Unix(lastLoginUnix, 0).UTC()
+	u.normalize()
 	return &u, nil
 }
 

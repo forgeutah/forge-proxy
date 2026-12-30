@@ -49,7 +49,7 @@ type adminEnv struct {
 // $u; done`).
 func runAdmin(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: forge-proxy admin <subcommand> [args...]\n\nsubcommands:\n  list-users [--match <substring>]\n  set-roles <email> <comma-roles>\n  force-logout <email>\n  force-logout-all\n  ssh-list-keys <email>\n  ssh-remove-key <fingerprint>\n  ssh-force-logout <email>\n  linkkeys-show <email>\n  linkkeys-unlink <email>")
+		return fmt.Errorf("usage: forge-proxy admin <subcommand> [args...]\n\nsubcommands:\n  list-users [--match <substring>]\n  set-roles <email|id> <comma-roles>\n  force-logout <email|id>\n  force-logout-all\n  ssh-list-keys <email|id>\n  ssh-remove-key <fingerprint>\n  ssh-force-logout <email|id>\n  linkkeys-show <email|id>\n  linkkeys-unlink <email|id>")
 	}
 
 	// Build the env up front: every subcommand needs config + DB + stores.
@@ -164,7 +164,7 @@ func adminListUsers(env *adminEnv, args []string) error {
 // operator sees on stderr.
 func adminSetRoles(env *adminEnv, args []string) error {
 	if len(args) != 2 {
-		return fmt.Errorf("usage: forge-proxy admin set-roles <email> <comma-roles>\n\npass an empty string for <comma-roles> to clear all roles")
+		return fmt.Errorf("usage: forge-proxy admin set-roles <email|id> <comma-roles>\n\npass an empty string for <comma-roles> to clear all roles")
 	}
 	email, rolesArg := args[0], args[1]
 	if strings.TrimSpace(email) == "" {
@@ -175,7 +175,7 @@ func adminSetRoles(env *adminEnv, args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	u, err := env.users.GetByEmail(ctx, email)
+	u, err := env.users.Lookup(ctx, email)
 	if err != nil {
 		if errors.Is(err, user.ErrNotFound) {
 			return fmt.Errorf("set-roles: no user with email %q (try `forge-proxy admin list-users --match %s`)", email, strings.Split(email, "@")[0])
@@ -195,13 +195,13 @@ func adminSetRoles(env *adminEnv, args []string) error {
 // trade-off), so this is the operator's manual step.
 func adminForceLogout(env *adminEnv, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: forge-proxy admin force-logout <email>")
+		return fmt.Errorf("usage: forge-proxy admin force-logout <email|id>")
 	}
 	email := args[0]
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	u, err := env.users.GetByEmail(ctx, email)
+	u, err := env.users.Lookup(ctx, email)
 	if err != nil {
 		if errors.Is(err, user.ErrNotFound) {
 			return fmt.Errorf("force-logout: no user with email %q", email)
@@ -297,7 +297,7 @@ func classifyBusy(err error) error {
 // pipelines.
 func adminSSHListKeys(env *adminEnv, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: forge-proxy admin ssh-list-keys <email>")
+		return fmt.Errorf("usage: forge-proxy admin ssh-list-keys <email|id>")
 	}
 	email := strings.TrimSpace(args[0])
 	if email == "" {
@@ -306,7 +306,7 @@ func adminSSHListKeys(env *adminEnv, args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	u, err := env.users.GetByEmail(ctx, email)
+	u, err := env.users.Lookup(ctx, email)
 	if err != nil {
 		if errors.Is(err, user.ErrNotFound) {
 			return fmt.Errorf("ssh-list-keys: no user with email %q (try `forge-proxy admin list-users --match %s`)", email, strings.Split(email, "@")[0])
@@ -345,7 +345,7 @@ func formatLastUsed(t time.Time) string {
 // force-logout, so off-boarding scripts can run twice without failing.
 func adminSSHRemoveKey(env *adminEnv, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: forge-proxy admin ssh-remove-key <fingerprint>\n\nlist fingerprints with `forge-proxy admin ssh-list-keys <email>`")
+		return fmt.Errorf("usage: forge-proxy admin ssh-remove-key <fingerprint>\n\nlist fingerprints with `forge-proxy admin ssh-list-keys <email|id>`")
 	}
 	fingerprint := strings.TrimSpace(args[0])
 	if fingerprint == "" {
@@ -386,7 +386,7 @@ func adminSSHRemoveKey(env *adminEnv, args []string) error {
 // things that do work.
 func adminSSHForceLogout(env *adminEnv, args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: forge-proxy admin ssh-force-logout <email>")
+		return fmt.Errorf("usage: forge-proxy admin ssh-force-logout <email|id>")
 	}
 	email := strings.TrimSpace(args[0])
 	if email == "" {
@@ -397,7 +397,7 @@ func adminSSHForceLogout(env *adminEnv, args []string) error {
 	// not as the process-boundary message.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	u, err := env.users.GetByEmail(ctx, email)
+	u, err := env.users.Lookup(ctx, email)
 	if err != nil {
 		if errors.Is(err, user.ErrNotFound) {
 			return fmt.Errorf("ssh-force-logout: no user with email %q", email)
@@ -428,11 +428,11 @@ func adminLinkKeys(env *adminEnv, args []string, unlink bool) error {
 		name = "linkkeys-unlink"
 	}
 	if len(args) != 1 {
-		return fmt.Errorf("usage: forge-proxy admin %s <email>", name)
+		return fmt.Errorf("usage: forge-proxy admin %s <email|id>", name)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	u, err := env.users.GetByEmail(ctx, args[0])
+	u, err := env.users.Lookup(ctx, args[0])
 	if err != nil {
 		if errors.Is(err, user.ErrNotFound) {
 			return fmt.Errorf("%s: no user with email %q", name, args[0])

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -490,5 +491,33 @@ func TestAdmin_LinkKeys_ShowAndUnlink(t *testing.T) {
 	}
 	if _, err := store.IdentityOf(ctx, alice.ID); !errors.Is(err, linkkeys.ErrNotLinked) {
 		t.Errorf("still linked after linkkeys-unlink: %v", err)
+	}
+}
+
+// A member who signed in with LinkKeys alone may have no email on file, so
+// every command that names a member also takes their id.
+func TestAdmin_MemberByID(t *testing.T) {
+	env, stdout := newAdminTestEnv(t)
+	ctx := context.Background()
+	u, err := env.users.UpsertFromLinkKeys(ctx, "11111111-1111-4111-8111-111111111111@catalystlinkkeys.com", "Foo", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strconv.FormatInt(u.ID, 10)
+
+	if err := dispatchAdmin(env, []string{"set-roles", id, "ai-dev"}); err != nil {
+		t.Fatalf("set-roles by id: %v", err)
+	}
+	if roles, err := env.users.Roles(ctx, u.ID); err != nil || len(roles) != 1 || roles[0] != "ai-dev" {
+		t.Errorf("roles = %v, %v", roles, err)
+	}
+	if err := dispatchAdmin(env, []string{"force-logout", id}); err != nil {
+		t.Errorf("force-logout by id: %v", err)
+	}
+	if err := dispatchAdmin(env, []string{"list-users"}); err != nil || !strings.Contains(stdout.String(), "Foo") {
+		t.Errorf("list-users: %v, %q", err, stdout.String())
+	}
+	if err := dispatchAdmin(env, []string{"set-roles", "999", "ai-dev"}); err == nil {
+		t.Error("set-roles for an unknown id succeeded")
 	}
 }

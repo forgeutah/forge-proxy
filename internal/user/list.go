@@ -63,6 +63,7 @@ func (s *Store) Search(ctx context.Context, substring string) ([]*User, error) {
 		u.Roles = roles
 		u.CreatedAt = time.Unix(createdAtSec, 0).UTC()
 		u.LastLoginAt = time.Unix(lastLoginUnix, 0).UTC()
+		u.normalize()
 		out = append(out, &u)
 	}
 	if err := rows.Err(); err != nil {
