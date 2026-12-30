@@ -65,6 +65,10 @@ func TestSSHServiceAPI_EndToEnd(t *testing.T) {
 		if cookie != nil {
 			req.AddCookie(cookie)
 		}
+		if method == "POST" && !strings.HasPrefix(target, "/internal/") {
+			// The enrollment page's own button.
+			req.Header.Set("Origin", "https://auth.test")
+		}
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		return rec
@@ -101,10 +105,16 @@ func TestSSHServiceAPI_EndToEnd(t *testing.T) {
 		t.Fatalf("enrollment page: %d, fingerprint shown = %v", rec.Code, strings.Contains(rec.Body.String(), fp))
 	}
 
-	// 4. Without a session, completing bounces to sign-in and binds nothing.
-	rec = call("GET", link.Path+"/complete", "", nil)
-	if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), "/auth/login?return_to=") {
-		t.Fatalf("complete without session: %d Location=%q", rec.Code, rec.Header().Get("Location"))
+	// 4. Without a session the page sends them to sign in, and neither
+	// the button nor the old link binds anything.
+	if !strings.Contains(rec.Body.String(), `href="/?return_to=`) {
+		t.Fatalf("enrollment page has no way to sign in")
+	}
+	for _, method := range []string{"POST", "GET"} {
+		rec = call(method, link.Path+"/complete", "", nil)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != link.Path {
+			t.Fatalf("%s complete without session: %d Location=%q", method, rec.Code, rec.Header().Get("Location"))
+		}
 	}
 	if rec := call("GET", identityURL, "", nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("key was bound without a signed-in member: %d", rec.Code)
@@ -121,7 +131,18 @@ func TestSSHServiceAPI_EndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	cookie := &http.Cookie{Name: session.CookieName, Value: sess.ID}
-	rec = call("GET", link.Path+"/complete", "", cookie)
+	// A link alone registers nothing, signed in or not: it leads back to
+	// the page, which now asks Alice by name.
+	if rec := call("GET", link.Path+"/complete", "", cookie); rec.Code != http.StatusSeeOther {
+		t.Fatalf("GET complete, signed in: %d, want a redirect to the page", rec.Code)
+	}
+	if rec := call("GET", identityURL, "", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("a link alone bound the key: %d", rec.Code)
+	}
+	if rec := call("GET", link.Path, "", cookie); !strings.Contains(rec.Body.String(), "Alice") || !strings.Contains(rec.Body.String(), `<form method="post"`) {
+		t.Fatalf("enrollment page, signed in, does not ask Alice to confirm")
+	}
+	rec = call("POST", link.Path+"/complete", "", cookie)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Key registered") {
 		t.Fatalf("complete: %d %s", rec.Code, rec.Body.String())
 	}
@@ -140,7 +161,7 @@ func TestSSHServiceAPI_EndToEnd(t *testing.T) {
 	}
 
 	// 7. The link is single-use, and the key cannot be enrolled again.
-	if rec := call("GET", link.Path+"/complete", "", cookie); rec.Code != http.StatusNotFound {
+	if rec := call("POST", link.Path+"/complete", "", cookie); rec.Code != http.StatusNotFound {
 		t.Errorf("second use of the link: %d, want 404", rec.Code)
 	}
 	if rec := call("POST", "/internal/ssh/enroll", `{"public_key":"`+line+`"}`, nil); rec.Code != http.StatusConflict {

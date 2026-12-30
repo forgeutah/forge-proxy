@@ -78,6 +78,13 @@ func newHandlers(t *testing.T, sess SessionLookup, users UserLookup, keys KeySto
 	return New(NewStore(time.Now), sess, users, keys, "auth.forgeut.dev")
 }
 
+// confirmRequest is the enrollment page's button being pressed.
+func confirmRequest(token string) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/ssh/enroll/"+token+"/complete", nil)
+	r.Header.Set("Origin", "https://auth.forgeut.dev")
+	return r
+}
+
 // --- Tests --------------------------------------------------------------
 
 func TestHandleStart_RendersFingerprint(t *testing.T) {
@@ -100,11 +107,87 @@ func TestHandleStart_RendersFingerprint(t *testing.T) {
 	if !strings.Contains(body, "SHA256:abc-fp") {
 		t.Errorf("body does not contain fingerprint:\n%s", body)
 	}
-	if !strings.Contains(body, "/auth/login?return_to=") {
-		t.Errorf("body does not contain login link:\n%s", body)
+	// Signed out: the way on is the sign-in page, which offers every way
+	// of signing in, set to come back to this page. Nothing here can
+	// register the key.
+	if !strings.Contains(body, `href="/?return_to=https%3A%2F%2Fauth.forgeut.dev%2Fssh%2Fenroll%2F`+token+`"`) {
+		t.Errorf("body does not link to the sign-in page with this page as return_to:\n%s", body)
 	}
-	if !strings.Contains(body, "ssh%2Fenroll%2F"+token+"%2Fcomplete") {
-		t.Errorf("body does not encode complete URL:\n%s", body)
+	if strings.Contains(body, "<form") || strings.Contains(body, "/auth/login") {
+		t.Errorf("signed-out page has a form or a Slack-only link:\n%s", body)
+	}
+}
+
+// Signed in, the page names the member and carries the button.
+func TestHandleStart_SignedIn_AsksTheMemberToConfirm(t *testing.T) {
+	sessStub := &stubSession{sess: &session.Session{ID: "sess-1", UserID: 7, ExpiresAt: time.Now().Add(time.Hour)}}
+	userStub := &stubUser{u: &user.User{ID: 7, Name: "Alice <b>", Email: "alice@example.com"}}
+	h := newHandlers(t, sessStub, userStub, &stubKeys{})
+	token, _ := h.Tokens.Mint("SHA256:abc-fp", "ssh-ed25519", []byte{1, 2, 3})
+
+	r := httptest.NewRequest(http.MethodGet, "/ssh/enroll/"+token, nil)
+	r.SetPathValue("token", token)
+	r.AddCookie(&http.Cookie{Name: session.CookieName, Value: "sess-1"})
+	w := httptest.NewRecorder()
+	h.HandleStart(w, r)
+
+	body := w.Body.String()
+	for _, want := range []string{
+		"SHA256:abc-fp",
+		"Alice &lt;b&gt; (alice@example.com)",
+		`<form method="post" action="/ssh/enroll/` + token + `/complete">`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body lacks %q:\n%s", want, body)
+		}
+	}
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") {
+		t.Errorf("CSP = %q, want the form allowed to this host only", csp)
+	}
+	// Looking is not registering: the token is still good.
+	if _, err := h.Tokens.Peek(token); err != nil {
+		t.Errorf("the page used up the token: %v", err)
+	}
+}
+
+// Only the page's own button registers a key. A link somebody sent, or a
+// form on another site, must not: the key would be the sender's, on the
+// member's account.
+func TestHandleComplete_OnlyFromThisHostsOwnPage(t *testing.T) {
+	keys := &stubKeys{}
+	sessStub := &stubSession{sess: &session.Session{ID: "sess-1", UserID: 7, ExpiresAt: time.Now().Add(time.Hour)}}
+	h := newHandlers(t, sessStub, &stubUser{u: &user.User{ID: 7}}, keys)
+	token, _ := h.Tokens.Mint("SHA256:abc", "ssh-ed25519", []byte{1})
+	mux := http.NewServeMux()
+	h.Mount(mux)
+	cookie := &http.Cookie{Name: session.CookieName, Value: "sess-1"}
+
+	for name, origin := range map[string]string{"no origin": "", "another site": "https://evil.example", "another forge host": "https://deuce.forgeut.dev"} {
+		r := httptest.NewRequest(http.MethodPost, "/ssh/enroll/"+token+"/complete", nil)
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("%s: status = %d, want 403", name, w.Code)
+		}
+	}
+	// The old link shape, opened by a signed-in member.
+	r := httptest.NewRequest(http.MethodGet, "/ssh/enroll/"+token+"/complete", nil)
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/ssh/enroll/"+token {
+		t.Errorf("GET complete: status = %d, location = %q; want back to the page", w.Code, w.Header().Get("Location"))
+	}
+
+	if len(keys.added) != 0 {
+		t.Fatalf("a key was registered: %+v", keys.added)
+	}
+	if _, err := h.Tokens.Peek(token); err != nil {
+		t.Errorf("the token was used up: %v", err)
 	}
 }
 
@@ -140,7 +223,7 @@ func TestHandleComplete_HappyPathBindsKey(t *testing.T) {
 		t.Fatalf("Mint: %v", err)
 	}
 
-	r := httptest.NewRequest(http.MethodGet, "/ssh/enroll/"+token+"/complete", nil)
+	r := confirmRequest(token)
 	r.SetPathValue("token", token)
 	r.Header.Set("User-Agent", "OpenSSH_9.6")
 	r.AddCookie(&http.Cookie{Name: session.CookieName, Value: "sess-1"})
@@ -162,7 +245,7 @@ func TestHandleComplete_HappyPathBindsKey(t *testing.T) {
 		t.Errorf("label = %q, want contains user agent", got.Label)
 	}
 	// Token must be consumed; second complete with same token must fail.
-	r2 := httptest.NewRequest(http.MethodGet, "/ssh/enroll/"+token+"/complete", nil)
+	r2 := confirmRequest(token)
 	r2.SetPathValue("token", token)
 	r2.AddCookie(&http.Cookie{Name: session.CookieName, Value: "sess-1"})
 	w2 := httptest.NewRecorder()
@@ -172,25 +255,24 @@ func TestHandleComplete_HappyPathBindsKey(t *testing.T) {
 	}
 }
 
-func TestHandleComplete_NoSessionCookieRedirectsToLogin(t *testing.T) {
+func TestHandleComplete_NoSessionGoesBackToThePage(t *testing.T) {
 	h := newHandlers(t, &stubSession{}, &stubUser{}, &stubKeys{})
 	token, _ := h.Tokens.Mint("SHA256:abc", "ssh-ed25519", []byte{1})
 
-	r := httptest.NewRequest(http.MethodGet, "/ssh/enroll/"+token+"/complete", nil)
+	r := confirmRequest(token)
 	r.SetPathValue("token", token)
 	w := httptest.NewRecorder()
 
 	h.HandleComplete(w, r)
 
-	if w.Code != http.StatusFound {
-		t.Errorf("status = %d, want 302", w.Code)
+	if w.Code != http.StatusSeeOther {
+		t.Errorf("status = %d, want 303", w.Code)
 	}
-	loc := w.Header().Get("Location")
-	if !strings.HasPrefix(loc, "/auth/login?return_to=") {
-		t.Errorf("Location = %q, want /auth/login redirect", loc)
+	if loc := w.Header().Get("Location"); loc != "/ssh/enroll/"+token {
+		t.Errorf("Location = %q, want the enrollment page", loc)
 	}
-	if !strings.Contains(loc, token) {
-		t.Errorf("Location does not preserve token: %q", loc)
+	if _, err := h.Tokens.Peek(token); err != nil {
+		t.Errorf("the token was used up with nobody signed in: %v", err)
 	}
 }
 
@@ -205,7 +287,7 @@ func TestHandleComplete_IdempotentReregisterForSameUser(t *testing.T) {
 
 	token, _ := h.Tokens.Mint("SHA256:abc", "ssh-ed25519", []byte{1})
 
-	r := httptest.NewRequest(http.MethodGet, "/ssh/enroll/"+token+"/complete", nil)
+	r := confirmRequest(token)
 	r.SetPathValue("token", token)
 	r.AddCookie(&http.Cookie{Name: session.CookieName, Value: "sess-1"})
 	w := httptest.NewRecorder()
@@ -228,7 +310,7 @@ func TestHandleComplete_KeyOwnedByDifferentUserRendersError(t *testing.T) {
 
 	token, _ := h.Tokens.Mint("SHA256:abc", "ssh-ed25519", []byte{1})
 
-	r := httptest.NewRequest(http.MethodGet, "/ssh/enroll/"+token+"/complete", nil)
+	r := confirmRequest(token)
 	r.SetPathValue("token", token)
 	r.AddCookie(&http.Cookie{Name: session.CookieName, Value: "sess-1"})
 	w := httptest.NewRecorder()
@@ -264,7 +346,7 @@ func TestHandleComplete_ExpiredTokenRenders404(t *testing.T) {
 
 	*clk = t0.Add(DefaultTTL + time.Second)
 
-	r := httptest.NewRequest(http.MethodGet, "/ssh/enroll/"+token+"/complete", nil)
+	r := confirmRequest(token)
 	r.SetPathValue("token", token)
 	r.AddCookie(&http.Cookie{Name: session.CookieName, Value: "sess-1"})
 	w := httptest.NewRecorder()

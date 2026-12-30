@@ -730,10 +730,29 @@ Users register a key by connecting once with stock `ssh`:
 ssh deuce.forgeut.dev -p 2222
 ```
 
-The proxy does not recognise the key, so it returns a one-time enrollment
-URL bound to that key's fingerprint. The user opens it, signs in with Slack,
-and the key is bound to their account. Subsequent connections authenticate
+The proxy does not recognise the key, so it prints a one-time enrollment
+URL bound to that key's fingerprint and waits. The user opens the link,
+signs in if they are not signed in already (with Slack, or with LinkKeys
+where [that is on](#signing-in-with-linkkeys-alone)), checks the
+fingerprint, and presses **Register this key**. The waiting `ssh` then
+carries on by itself, signed in. Subsequent connections authenticate
 normally, and VSCode Remote SSH works from then on.
+
+The connection waits up to five minutes. After that, or if too many
+connections are already waiting, it ends, and the user runs `ssh` again
+once the key is registered; the link itself is good for ten minutes.
+
+Two things keep this from being a way in:
+
+- A link is made only for a key the client has signed with on that
+  connection. Naming somebody's public key, which is no secret, gets
+  neither a link nor a wait. The cost is one signature for each
+  unregistered key a client offers before a registered one: a tap, for a
+  key on a security token.
+- Opening the link registers nothing. Only the button does, on the page
+  that shows the fingerprint, to the member who is signed in. A link
+  somebody sends you cannot put their key on your account unless you
+  press it.
 
 **Do the first connection with stock `ssh`, not VSCode.** The enrollment
 prompt arrives as a keyboard-interactive challenge, and VSCode's SSH client

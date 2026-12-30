@@ -28,6 +28,10 @@ import (
 const (
 	extUserID      = "forge_user_id"
 	extFingerprint = "forge_fingerprint"
+	// extUnregistered marks the Permissions of a key nobody has
+	// registered, and carries its fingerprint. Such Permissions name no
+	// user and never reach a finished handshake.
+	extUnregistered = "forge_unregistered"
 )
 
 // KeyLookup is the minimal contract the server needs from sshkey.Store.
@@ -80,13 +84,12 @@ type AuthenticatedConn struct {
 	ClientAddr string
 }
 
-// pendingEnrollKey is the per-handshake record we hold between
-// PublicKeyCallback observing an unknown fingerprint and the keyboard-
-// interactive callback that emits the URL. We don't decide enrollment from
-// inside PublicKeyCallback because we want to let the client try other
-// keys first — only when the publickey method is exhausted does the
-// server prompt for KBI, and at that point we mint a token for the LAST
-// unknown key the client offered.
+// pendingEnrollKey is the per-handshake record of an unregistered key the
+// client has signed with, held between verifiedPublicKeyCallback and the
+// keyboard-interactive callback that starts an enrollment for it. The
+// enrollment is not started at the signature because the client may have
+// other keys to try first: only when publickey is exhausted does it come to
+// keyboard-interactive, and the record is then of the LAST such key.
 type pendingEnrollKey struct {
 	fingerprint string
 	keyType     string
@@ -94,11 +97,11 @@ type pendingEnrollKey struct {
 	storedAt    time.Time
 }
 
-// pendingEnrollTTL bounds how long an unknown-fingerprint record sits in
-// the per-conn map before we treat it as garbage. Handshakes that complete
-// in under a second is the common case; ten seconds is comfortably above
-// the noise floor and well below any human-scale handshake time.
-const pendingEnrollTTL = 10 * time.Second
+// pendingEnrollTTL bounds how long such a record sits in the per-conn map
+// before it is treated as left behind by a client that went away. The gap
+// it has to cover is the client working through its remaining keys, which
+// can include a person typing a passphrase.
+const pendingEnrollTTL = 2 * time.Minute
 
 // proxyHeaderTimeout bounds the wait for a PROXY protocol header. The
 // forwarder sends it immediately, so anything slower is not the forwarder.
@@ -122,8 +125,30 @@ type Server struct {
 
 	pending sync.Map // map[string]pendingEnrollKey, keyed by ssh.ConnMetadata.SessionID() bytes
 
+	// Handshakes waiting, with their enrollment link on screen, for the
+	// key to be registered. See keyboardInteractiveCallback.
+	enrollWait    time.Duration // how long one waits
+	enrollPoll    time.Duration // how often it looks
+	waitMu        sync.Mutex
+	waiters       int            // all of them
+	waitersByHost map[string]int // per client address
+	quit          chan struct{}  // closed by Shutdown, to release them
+
 	now func() time.Time
 }
+
+// These bound what an unauthenticated client can hold open by offering an
+// unknown key and sitting on the link. Past either cap a client still gets
+// its link, and is told to connect again once it has used it.
+const (
+	defaultEnrollWait    = 5 * time.Minute
+	defaultEnrollPoll    = 2 * time.Second
+	maxEnrollWaiters     = 64
+	maxEnrollWaitersHost = 4
+	// enrollKeepalive is how often a waiting client is sent an empty
+	// message, which is how the server learns that it has gone.
+	enrollKeepalive = 30 * time.Second
+)
 
 // New constructs a Server. forwarder may be nil during tests that only
 // exercise the auth path (the server will return an error before invoking
@@ -141,6 +166,11 @@ func New(cfg Config, keys KeyLookup, users UserLookup, tokens TokenMinter, forwa
 		logger:    logger,
 		conns:     make(map[*ssh.ServerConn]*sessionEntry),
 		now:       time.Now,
+
+		enrollWait:    defaultEnrollWait,
+		enrollPoll:    defaultEnrollPoll,
+		waitersByHost: make(map[string]int),
+		quit:          make(chan struct{}),
 	}
 }
 
@@ -290,6 +320,9 @@ func (s *Server) acceptLoop(ctx context.Context, l net.Listener, up Upstream) {
 // connections close so handler goroutines unblock from ServerConn.Wait.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
+	if !s.closed && s.quit != nil {
+		close(s.quit) // releases handshakes waiting on an enrollment
+	}
 	s.closed = true
 	listeners := s.listeners
 	s.listeners = nil
@@ -433,6 +466,7 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn, up Upstream) {
 func (s *Server) serverConfig() *ssh.ServerConfig {
 	cfg := &ssh.ServerConfig{
 		PublicKeyCallback:           s.publicKeyCallback,
+		VerifiedPublicKeyCallback:   s.verifiedPublicKeyCallback,
 		KeyboardInteractiveCallback: s.keyboardInteractiveCallback,
 		PublicKeyAuthAlgorithms: []string{
 			ssh.KeyAlgoED25519,
@@ -467,16 +501,15 @@ func (s *Server) serverConfig() *ssh.ServerConfig {
 	return cfg
 }
 
-// publicKeyCallback runs on every offered key. On a known fingerprint we
-// stash the identity in Permissions.Extensions and return success.
+// publicKeyCallback runs on every offered key, which may be only a query:
+// the client asking whether a key would do, with no proof that it holds it.
 //
-// On an unknown fingerprint we DO NOT advance to KBI immediately —
-// instead we record the offered key against the connection's SessionID
-// and return a plain authn-failed error. That gives the client a chance
-// to try additional keys (the multi-key fingering case). When the client
-// exhausts publickey and falls through to keyboard-interactive,
-// keyboardInteractiveCallback below reads the recorded key and mints an
-// enrollment token for it.
+// A registered key answers yes, with the member it belongs to in
+// Permissions.Extensions. An unregistered key answers yes too, marked as
+// unregistered and belonging to nobody, so that the client goes on to sign
+// with it. verifiedPublicKeyCallback then turns it away, having learned
+// what the enrollment wait needs to know: that the client does hold the
+// key. A key that is merely named, never signed with, gets nothing.
 //
 // CRITICAL: authorization is read from Permissions.Extensions AFTER
 // ssh.NewServerConn returns — see handleConn. This callback may be invoked
@@ -497,8 +530,6 @@ func (s *Server) publicKeyCallback(meta ssh.ConnMetadata, key ssh.PublicKey) (*s
 				"got", rec.Fingerprint, "want", fp)
 			return nil, errors.New("authn fingerprint mismatch")
 		}
-		// Clear any pending enrollment now that auth succeeded.
-		s.pending.Delete(string(meta.SessionID()))
 		return &ssh.Permissions{
 			Extensions: map[string]string{
 				extUserID:      strconv.FormatInt(rec.UserID, 10),
@@ -511,32 +542,58 @@ func (s *Server) publicKeyCallback(meta ssh.ConnMetadata, key ssh.PublicKey) (*s
 			"fingerprint", fp, "error", err.Error())
 		return nil, fmt.Errorf("sshproxy: key lookup: %w", err)
 	}
+	return &ssh.Permissions{Extensions: map[string]string{extUnregistered: fp}}, nil
+}
 
-	// Unknown fingerprint: remember it against this handshake so KBI can
-	// mint a token for the *last* unknown key the client offered. Returning
-	// a regular error lets the client try its next configured identity.
+// errUnregistered ends a publickey attempt made with a key nobody has
+// registered. It is an ordinary failure: the client tries its next key, or
+// moves on to keyboard-interactive and the enrollment link.
+var errUnregistered = errors.New("publickey: key is not registered")
+
+// verifiedPublicKeyCallback runs once the client has signed with a key
+// publicKeyCallback said yes to. A registered key signs the member in. An
+// unregistered one is remembered against this handshake as a key the client
+// has proved it holds, which is the one thing keyboardInteractiveCallback
+// will start an enrollment for, and is then refused.
+//
+// Refusing here rather than at the query costs the client one signature for
+// each unregistered key it offers. It is what lets a first connection wait
+// for its enrollment and then carry on: OpenSSH will not go back to
+// publickey once its keys are used up, so the proof has to come first.
+func (s *Server) verifiedPublicKeyCallback(meta ssh.ConnMetadata, key ssh.PublicKey, perms *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+	if perms == nil || perms.Extensions[extUnregistered] == "" {
+		// Signed in with a registered key: no enrollment is pending.
+		s.pending.Delete(string(meta.SessionID()))
+		return perms, nil
+	}
+	// With several unregistered keys the last one signed with wins, as
+	// the last one offered used to.
 	s.pending.Store(string(meta.SessionID()), pendingEnrollKey{
-		fingerprint: fp,
+		fingerprint: ssh.FingerprintSHA256(key),
 		keyType:     key.Type(),
 		blob:        append([]byte(nil), key.Marshal()...),
 		storedAt:    s.now(),
 	})
-	return nil, errors.New("publickey: unknown fingerprint")
+	return nil, errUnregistered
 }
 
 // keyboardInteractiveCallback is reached after the client exhausts
-// publickey (every offered key was unknown). It reads the pending-enroll
-// record left by publicKeyCallback, mints an enrollment token for the
-// LAST offered key, emits the URL in the instruction field, and returns
-// an error so the connection terminates cleanly.
+// publickey (every key it signed with was unregistered). It reads the record
+// verifiedPublicKeyCallback left, mints an enrollment token for that key
+// and shows the member the link.
+//
+// Then it waits, with the connection open, for the member to use the link,
+// and signs them in as whoever the key was registered to. That is safe
+// because the record exists only for a key this client signed with on this
+// connection. Without that, anyone could name a member's public key, which
+// is no secret, and wait for the member to register it.
 func (s *Server) keyboardInteractiveCallback(meta ssh.ConnMetadata, challenge ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
 	s.sweepPendingLocked()
 
 	raw, ok := s.pending.LoadAndDelete(string(meta.SessionID()))
 	if !ok {
-		// Client offered keyboard-interactive without first trying
-		// publickey. We don't support that — every legitimate auth
-		// flow starts with publickey.
+		// The client came to keyboard-interactive without having signed
+		// with a key. There is nothing to enroll.
 		return nil, errors.New("publickey authentication required — offer a key first")
 	}
 	pending := raw.(pendingEnrollKey)
@@ -547,19 +604,106 @@ func (s *Server) keyboardInteractiveCallback(meta ssh.ConnMetadata, challenge ss
 			"fingerprint", pending.fingerprint, "error", err.Error())
 		return nil, fmt.Errorf("sshproxy: mint token: %w", err)
 	}
-
 	url := s.tokens.EnrollURL(token)
-	instruction := "Unknown SSH key " + pending.fingerprint + ".\nEnroll: " + url + "\nThen retry your SSH command.\n"
-
 	s.logger.Info("ssh_enroll_url_issued",
 		"fingerprint", pending.fingerprint,
 		"key_type", pending.keyType)
 
-	// Zero-question KBI: instruction only. The client renders the
-	// instruction and we return an error to terminate cleanly. The
-	// answer slice (if any) is ignored.
-	_, _ = challenge("", instruction, nil, nil)
-	return nil, errors.New("enrollment required — visit the URL above and retry SSH")
+	retry := errors.New("enrollment required — visit the URL above and retry SSH")
+	head := "This SSH key is not registered yet: " + pending.fingerprint + "\n\nOpen this link to register it:\n  " + url + "\n\n"
+
+	release, ok := s.acquireWaiter(meta.RemoteAddr())
+	if !ok {
+		// Zero-question KBI: instruction only. The client renders it
+		// and the error ends the connection cleanly.
+		_, _ = challenge("", head+"Then run your ssh command again.\n", nil, nil)
+		return nil, retry
+	}
+	defer release()
+
+	if _, err := challenge("", head+"Waiting here while you do. This carries on by itself.\n", nil, nil); err != nil {
+		return nil, err
+	}
+	rec := s.waitForEnrollment(pending.fingerprint, challenge)
+	if rec == nil {
+		_, _ = challenge("", "Still not registered. Open the link, then run your ssh command again.\n", nil, nil)
+		return nil, retry
+	}
+	if subtle.ConstantTimeCompare([]byte(rec.Fingerprint), []byte(pending.fingerprint)) != 1 {
+		s.logger.Warn("ssh_fingerprint_mismatch_after_lookup", "got", rec.Fingerprint, "want", pending.fingerprint)
+		return nil, errors.New("authn fingerprint mismatch")
+	}
+	s.logger.Info("ssh_enroll_wait_completed", "fingerprint", pending.fingerprint, "user_id", rec.UserID)
+	_, _ = challenge("", "Key registered. Signing you in.\n", nil, nil)
+	return &ssh.Permissions{
+		Extensions: map[string]string{
+			extUserID:      strconv.FormatInt(rec.UserID, 10),
+			extFingerprint: pending.fingerprint,
+		},
+	}, nil
+}
+
+// acquireWaiter takes one of the places for a handshake that waits on an
+// enrollment, within the caps for the server and for one client address.
+// The returned function gives it back.
+func (s *Server) acquireWaiter(addr net.Addr) (release func(), ok bool) {
+	host := ""
+	if addr != nil {
+		host = addr.String()
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+	}
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	if s.waiters >= maxEnrollWaiters || s.waitersByHost[host] >= maxEnrollWaitersHost {
+		return nil, false
+	}
+	s.waiters++
+	s.waitersByHost[host]++
+	return func() {
+		s.waitMu.Lock()
+		defer s.waitMu.Unlock()
+		s.waiters--
+		if s.waitersByHost[host]--; s.waitersByHost[host] <= 0 {
+			delete(s.waitersByHost, host)
+		}
+	}, true
+}
+
+// waitForEnrollment returns the key's record once it is registered, or nil
+// if the wait ran out first. It gives up early when the server is shutting
+// down or the client has gone, which it learns by sending it an empty
+// message now and then.
+func (s *Server) waitForEnrollment(fingerprint string, challenge ssh.KeyboardInteractiveChallenge) *sshkey.Key {
+	deadline := time.NewTimer(s.enrollWait)
+	defer deadline.Stop()
+	poll := time.NewTicker(s.enrollPoll)
+	defer poll.Stop()
+	keepalive := time.NewTicker(enrollKeepalive)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-s.quit:
+			return nil
+		case <-deadline.C:
+			return nil
+		case <-keepalive.C:
+			if _, err := challenge("", "", nil, nil); err != nil {
+				return nil
+			}
+		case <-poll.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			rec, err := s.keys.Get(ctx, fingerprint)
+			cancel()
+			if err == nil {
+				return rec
+			}
+			if !errors.Is(err, sshkey.ErrNotFound) {
+				s.logger.Error("ssh_key_lookup_failed", "fingerprint", fingerprint, "error", err.Error())
+			}
+		}
+	}
 }
 
 // sweepPendingLocked purges pending-enroll records older than the TTL.
