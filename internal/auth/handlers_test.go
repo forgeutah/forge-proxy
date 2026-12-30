@@ -954,3 +954,27 @@ func TestOIDC_NotReady_DoesNotBlockConstruction(t *testing.T) {
 // stress tests. Kept here for future tests that exercise the full TLS path.
 var _ = io.Discard
 var _ = fmt.Sprintf
+
+// The sign-in page is told which LinkKeys account this browser last signed
+// in with, so it can put it back in the box. Only while LinkKeys sign-in is
+// on.
+func TestMe_LinkKeysAccount(t *testing.T) {
+	f := newFixture(t)
+	f.handler.LinkKeysAccount = func(*http.Request) string { return "foo@example.org" }
+	get := func() string {
+		rec := httptest.NewRecorder()
+		f.handler.HandleMe(rec, httptest.NewRequest(http.MethodGet, "/auth/me", nil))
+		return rec.Body.String()
+	}
+	if body := get(); strings.Contains(body, "linkkeys_account") {
+		t.Errorf("with LinkKeys sign-in off, /auth/me names an account: %s", body)
+	}
+	f.handler.LinkKeysSignIn = true
+	if body := get(); !strings.Contains(body, `"linkkeys_account":"foo@example.org"`) {
+		t.Errorf("/auth/me = %s, want the remembered account", body)
+	}
+	f.handler.LinkKeysAccount = func(*http.Request) string { return "" }
+	if body := get(); strings.Contains(body, "linkkeys_account") {
+		t.Errorf("with nothing remembered, /auth/me names an account: %s", body)
+	}
+}

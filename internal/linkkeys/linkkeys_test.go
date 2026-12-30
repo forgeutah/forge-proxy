@@ -1211,3 +1211,112 @@ func TestParseAccount(t *testing.T) {
 		}
 	}
 }
+
+// The account of a sign-in that worked is remembered for the sign-in page's
+// box, as it was typed. One that did not work is not.
+func TestLogin_RemembersTheAccountThatWorked(t *testing.T) {
+	f := newFixture(t)
+	remembered := func(cookies ...*http.Cookie) string {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, c := range cookies {
+			if c != nil {
+				req.AddCookie(c)
+			}
+		}
+		return RememberedAccount(req)
+	}
+
+	// Typed with capitals in the domain and space around it; kept tidy.
+	rec := f.login("  Foo@"+strings.ToUpper(testHome)+" ", "", testOrigin)
+	trying := cookie(rec, tryingCookieName)
+	if trying == nil || !trying.HttpOnly || !trying.Secure || trying.SameSite != http.SameSiteLaxMode || trying.Path != "/" || trying.Domain != "" {
+		t.Fatalf("trying cookie = %+v, want one only this host gets and no script reads", trying)
+	}
+	if trying.MaxAge != int(pendingLifetime/time.Second) {
+		t.Errorf("trying cookie lives %ds, want as long as the round-trip may take", trying.MaxAge)
+	}
+	// Starting remembers nothing yet.
+	if cookie(rec, rememberCookieName) != nil || remembered(trying) != "" {
+		t.Fatal("an account was remembered before its sign-in worked")
+	}
+
+	tr := trip{pending: cookie(rec, pendingCookieName), nonce: f.rp.signed[len(f.rp.signed)-1].Nonce}
+	f.callback(tr, f.signIn(tr, lkFoo, nil))
+	done := f.do(httptest.NewRequest(http.MethodGet, "/auth/linkkeys/finish", nil), tr.pending, trying)
+	if cookie(done, session.CookieName) == nil {
+		t.Fatalf("the sign-in did not finish: status = %d", done.Code)
+	}
+	kept := cookie(done, rememberCookieName)
+	if kept == nil || !kept.HttpOnly || !kept.Secure || kept.SameSite != http.SameSiteLaxMode || kept.Domain != "" || kept.MaxAge != int(rememberFor/time.Second) {
+		t.Fatalf("remember cookie = %+v", kept)
+	}
+	if got := remembered(kept); got != "Foo@"+testHome {
+		t.Errorf("remembered %q, want what was typed, tidied", got)
+	}
+	// The cookie for the trip is done with.
+	if c := cookie(done, tryingCookieName); c == nil || c.MaxAge >= 0 {
+		t.Errorf("trying cookie after the sign-in = %+v, want it cleared", c)
+	}
+
+	// A sign-in that is refused leaves what was remembered alone.
+	rec = f.login("someone-else@"+testHome, "", testOrigin, kept)
+	tr = trip{pending: cookie(rec, pendingCookieName), nonce: f.rp.signed[len(f.rp.signed)-1].Nonce}
+	f.callback(tr, f.signIn(tr, lkFoo, func(l *login) { l.info.Claims = nil }))
+	refused := f.do(httptest.NewRequest(http.MethodGet, "/auth/linkkeys/finish", nil), tr.pending, cookie(rec, tryingCookieName), kept)
+	if cookie(refused, session.CookieName) != nil || cookie(refused, rememberCookieName) != nil {
+		t.Error("a refused sign-in changed what is remembered")
+	}
+
+	// A sign-in that went to one domain does not remember an account at
+	// another, whatever the browser's cookie says.
+	rec = f.login("foo@"+testHome, "", testOrigin)
+	tr = trip{pending: cookie(rec, pendingCookieName), nonce: f.rp.signed[len(f.rp.signed)-1].Nonce}
+	f.callback(tr, f.signIn(tr, lkFoo, nil))
+	swapped := accountCookie(tryingCookieName, "mallory@elsewhere.example", pendingLifetime)
+	done = f.do(httptest.NewRequest(http.MethodGet, "/auth/linkkeys/finish", nil), tr.pending, swapped)
+	if cookie(done, session.CookieName) == nil {
+		t.Fatal("the sign-in did not finish")
+	}
+	if cookie(done, rememberCookieName) != nil {
+		t.Error("an account at another domain was remembered")
+	}
+}
+
+// The human check a Slack member takes is not a sign-in, and remembers
+// nothing.
+func TestCheck_RemembersNothing(t *testing.T) {
+	f := newFixture(t)
+	m := f.member("U1")
+	rec := f.do(httptest.NewRequest(http.MethodGet, StartPath+"?account="+url.QueryEscape("foo@"+testHome), nil), m.cookie)
+	if cookie(rec, tryingCookieName) != nil || cookie(rec, rememberCookieName) != nil {
+		t.Error("a human check set a sign-in's cookies")
+	}
+}
+
+// What comes back in a cookie is read as strictly as what is typed.
+func TestRememberedAccount_ReadsOnlyAccounts(t *testing.T) {
+	read := func(value string) string {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(&http.Cookie{Name: rememberCookieName, Value: value})
+		return RememberedAccount(req)
+	}
+	enc := func(s string) string { return accountCookie(rememberCookieName, s, time.Hour).Value }
+	for in, want := range map[string]string{
+		enc("foo@" + testHome):                 "foo@" + testHome,
+		enc(testHome):                          testHome,
+		enc("Foo.Bar@" + testHome):             "Foo.Bar@" + testHome,
+		enc("foo@not a domain"):                "",
+		enc("<script>@" + testHome):            "<script>@" + testHome, // a name, shown as text
+		enc("foo\x00\n@" + testHome):           "",
+		enc(strings.Repeat("a", 400) + "@x.y"): "",
+		"not base64!!":                         "",
+		"":                                     "",
+	} {
+		if got := read(in); got != want {
+			t.Errorf("read(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if RememberedAccount(httptest.NewRequest(http.MethodGet, "/", nil)) != "" {
+		t.Error("no cookie should be no account")
+	}
+}

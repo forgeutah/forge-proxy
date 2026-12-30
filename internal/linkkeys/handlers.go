@@ -252,6 +252,10 @@ func (h *Handlers) begin(w http.ResponseWriter, r *http.Request, p pending, user
 	logger.Info("linkkeys/start: round-trip started", "home", home, "sign_in", p.Login)
 
 	http.SetCookie(w, regularrp.PendingLoginCookie(pendingCookieName, handle, pendingLifetime))
+	if p.Login {
+		// What was typed, to be remembered if this sign-in works.
+		http.SetCookie(w, accountCookie(tryingCookieName, typedAccount(username, home), pendingLifetime))
+	}
 	hd := w.Header()
 	hd.Set("Content-Type", "text/html; charset=utf-8")
 	hd.Set("Cache-Control", "no-store")
@@ -593,6 +597,7 @@ func (h *Handlers) finishLogin(w http.ResponseWriter, r *http.Request, p *pendin
 	logger.Info("linkkeys/login: sign-in succeeded",
 		"user_id", u.ID, "account", account, "session_id", httplog.SessionID(sess.ID))
 	clearPending(w)
+	remember(w, r, p.HomeDomain)
 	session.Set(w, sess.ID, sess.ExpiresAt, h.cfg.CookieDomain)
 	http.Redirect(w, r, h.returnTo(p.ReturnTo), http.StatusSeeOther)
 }

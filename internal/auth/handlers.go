@@ -39,6 +39,10 @@ type Handler struct {
 	// LinkKeysSignIn tells the sign-in page, through /auth/me, to offer
 	// signing in with LinkKeys. Set before serving.
 	LinkKeysSignIn bool
+	// LinkKeysAccount reads the LinkKeys account the browser last signed
+	// in with, for the sign-in page to put back in its box. Nil when
+	// LinkKeys sign-in is off. Set before serving.
+	LinkKeysAccount func(*http.Request) string
 }
 
 // NewHandler is the convenience constructor. Keeping the dependencies on
@@ -93,6 +97,9 @@ type meResponse struct {
 	// LinkKeysSignIn is true when a person may sign in with LinkKeys
 	// instead of Slack; the page then shows the form for it.
 	LinkKeysSignIn bool `json:"linkkeys_sign_in,omitempty"`
+	// LinkKeysAccount is the account this browser last signed in with,
+	// for the form's box to start with. Empty when there is none.
+	LinkKeysAccount string `json:"linkkeys_account,omitempty"`
 	// Build is always populated (even for signed-out callers) so the
 	// React app can display the running binary's version in the footer
 	// without a separate fetch. See internal/buildinfo for provenance.
@@ -124,6 +131,9 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 
 	resp := meResponse{SignedIn: false, Build: buildinfo.Get(), LinkKeysSignIn: h.LinkKeysSignIn}
+	if h.LinkKeysSignIn && h.LinkKeysAccount != nil {
+		resp.LinkKeysAccount = h.LinkKeysAccount(r)
+	}
 
 	id, ok := session.Read(r)
 	if !ok {
