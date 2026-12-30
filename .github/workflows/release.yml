@@ -37,7 +37,7 @@ jobs:
         with:
           # Match go.mod's toolchain so the matrix builds the same way as
           # local dev. Bump when go.mod bumps.
-          go-version: '1.25'
+          go-version: '1.26'
           # Cache module + build downloads to keep release runs under a
           # minute end-to-end.
           cache: true

@@ -24,6 +24,7 @@ import (
 
 	"github.com/forgeutah/forge-proxy/internal/config"
 	"github.com/forgeutah/forge-proxy/internal/db"
+	"github.com/forgeutah/forge-proxy/internal/linkkeys"
 	"github.com/forgeutah/forge-proxy/internal/session"
 	"github.com/forgeutah/forge-proxy/internal/sshkey"
 	"github.com/forgeutah/forge-proxy/internal/user"
@@ -48,7 +49,7 @@ type adminEnv struct {
 // $u; done`).
 func runAdmin(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: forge-proxy admin <subcommand> [args...]\n\nsubcommands:\n  list-users [--match <substring>]\n  set-roles <email> <comma-roles>\n  force-logout <email>\n  force-logout-all\n  ssh-list-keys <email>\n  ssh-remove-key <fingerprint>\n  ssh-force-logout <email>")
+		return fmt.Errorf("usage: forge-proxy admin <subcommand> [args...]\n\nsubcommands:\n  list-users [--match <substring>]\n  set-roles <email> <comma-roles>\n  force-logout <email>\n  force-logout-all\n  ssh-list-keys <email>\n  ssh-remove-key <fingerprint>\n  ssh-force-logout <email>\n  linkkeys-show <email>\n  linkkeys-unlink <email>")
 	}
 
 	// Build the env up front: every subcommand needs config + DB + stores.
@@ -85,6 +86,10 @@ func dispatchAdmin(env *adminEnv, args []string) error {
 		return adminSSHRemoveKey(env, rest)
 	case "ssh-force-logout":
 		return adminSSHForceLogout(env, rest)
+	case "linkkeys-show":
+		return adminLinkKeys(env, rest, false)
+	case "linkkeys-unlink":
+		return adminLinkKeys(env, rest, true)
 	default:
 		return fmt.Errorf("unknown subcommand %q", sub)
 	}
@@ -409,4 +414,46 @@ func adminSSHForceLogout(env *adminEnv, args []string) error {
 			"  2. forge-proxy admin ssh-remove-key <fingerprint>   # blocks all future connections\n"+
 			"  3. restart forge-proxy to drop sessions that are still open",
 		u.Email, u.ID, u.Email)
+}
+
+// adminLinkKeys prints the LinkKeys account a member has linked for the
+// human check or, with unlink, removes the link. Unlinking also ends the
+// human decision of each of the member's sessions, so their next request to
+// a "human" upstream goes through the check again and can link another
+// account. Members cannot do this themselves: one who could might borrow an
+// account that somebody else was vouched for.
+func adminLinkKeys(env *adminEnv, args []string, unlink bool) error {
+	name := "linkkeys-show"
+	if unlink {
+		name = "linkkeys-unlink"
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("usage: forge-proxy admin %s <email>", name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	u, err := env.users.GetByEmail(ctx, args[0])
+	if err != nil {
+		if errors.Is(err, user.ErrNotFound) {
+			return fmt.Errorf("%s: no user with email %q", name, args[0])
+		}
+		return classifyBusy(err)
+	}
+	store := linkkeys.NewStore(env.database, nil)
+	id, err := store.IdentityOf(ctx, u.ID)
+	if errors.Is(err, linkkeys.ErrNotLinked) {
+		return fmt.Errorf("%s: %s (id=%d) has no linked LinkKeys account", name, u.Email, u.ID)
+	}
+	if err != nil {
+		return classifyBusy(err)
+	}
+	if !unlink {
+		fmt.Fprintf(env.stdout, "%s (id=%d) is linked to %s since %s\n", u.Email, u.ID, id, id.CreatedAt.Format(time.RFC3339))
+		return nil
+	}
+	if err := store.Unlink(ctx, u.ID); err != nil {
+		return classifyBusy(err)
+	}
+	fmt.Fprintf(env.stdout, "linkkeys-unlink: unlinked %s from %s (id=%d)\n", id, u.Email, u.ID)
+	return nil
 }

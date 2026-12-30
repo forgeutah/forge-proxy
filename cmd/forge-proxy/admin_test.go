@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/forgeutah/forge-proxy/internal/db"
+	"github.com/forgeutah/forge-proxy/internal/linkkeys"
 	"github.com/forgeutah/forge-proxy/internal/session"
 	"github.com/forgeutah/forge-proxy/internal/sshkey"
 	"github.com/forgeutah/forge-proxy/internal/user"
@@ -451,5 +453,42 @@ func TestAdmin_SSHSubcommands_UsageErrors(t *testing.T) {
 				t.Error("expected a usage error")
 			}
 		})
+	}
+}
+
+// TestAdmin_LinkKeys_ShowAndUnlink covers the operator's side of the human
+// check: seeing which LinkKeys account a member linked, and removing the
+// link so they can link another.
+func TestAdmin_LinkKeys_ShowAndUnlink(t *testing.T) {
+	env, stdout := newAdminTestEnv(t)
+	ctx := context.Background()
+	alice := seedUser(t, env, "U_ALICE", "alice@example.com", "Alice")
+	seedUser(t, env, "U_BOB", "bob@example.com", "Bob")
+	store := linkkeys.NewStore(env.database, nil)
+	const lkID = "11111111-1111-4111-8111-111111111111"
+	if err := store.Link(ctx, alice.ID, lkID, "catalystlinkkeys.com"); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	if err := dispatchAdmin(env, []string{"linkkeys-show", "alice@example.com"}); err != nil {
+		t.Fatalf("linkkeys-show: %v", err)
+	}
+	if !strings.Contains(stdout.String(), lkID+"@catalystlinkkeys.com") {
+		t.Errorf("linkkeys-show output missing the account: %q", stdout.String())
+	}
+	for _, sub := range []string{"linkkeys-show", "linkkeys-unlink"} {
+		if err := dispatchAdmin(env, []string{sub, "bob@example.com"}); err == nil || !strings.Contains(err.Error(), "no linked LinkKeys account") {
+			t.Errorf("%s for an unlinked member: err = %v", sub, err)
+		}
+		if err := dispatchAdmin(env, []string{sub, "nobody@example.com"}); err == nil || !strings.Contains(err.Error(), "no user with email") {
+			t.Errorf("%s for an unknown member: err = %v", sub, err)
+		}
+	}
+
+	if err := dispatchAdmin(env, []string{"linkkeys-unlink", "alice@example.com"}); err != nil {
+		t.Fatalf("linkkeys-unlink: %v", err)
+	}
+	if _, err := store.IdentityOf(ctx, alice.ID); !errors.Is(err, linkkeys.ErrNotLinked) {
+		t.Errorf("still linked after linkkeys-unlink: %v", err)
 	}
 }
