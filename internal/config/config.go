@@ -135,6 +135,12 @@ type LinkKeys struct {
 	// refresh tickets made for any other application are refused.
 	AppAccountID string
 	AppID        string
+
+	// SignIn lets a person sign in with LinkKeys alone, with no Slack
+	// account: anyone the RP domain vouches for as human becomes a member.
+	// Off unless LINKKEYS_SIGN_IN is set, because it widens who can get a
+	// session from "is in the Slack workspace" to that.
+	SignIn bool
 }
 
 // Upstream is one entry in UpstreamMap: where to forward, and which roles
@@ -454,6 +460,14 @@ func loadLinkKeys() (*LinkKeys, []string) {
 	lk.AppID = strings.TrimSpace(os.Getenv("LINKKEYS_APP_ID"))
 	if lk.AppID == "" {
 		errs = append(errs, "LINKKEYS_APP_ID is required when LINKKEYS_RP_ADDR is set (the application id of the proxy's application account)")
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("LINKKEYS_SIGN_IN")); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("LINKKEYS_SIGN_IN %q must be 1 or 0", raw))
+		}
+		lk.SignIn = on
 	}
 
 	if len(errs) > 0 {

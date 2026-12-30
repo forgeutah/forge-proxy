@@ -55,6 +55,16 @@ func TestLinkKeys_Load(t *testing.T) {
 		t.Errorf("LinkKeys = %+v", lk)
 	}
 
+	if lk.SignIn {
+		t.Error("SignIn is on without LINKKEYS_SIGN_IN")
+	}
+	if cfg, err := setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_SIGN_IN": "1"})); err != nil || !cfg.LinkKeys.SignIn {
+		t.Errorf("LINKKEYS_SIGN_IN=1: %v", err)
+	}
+	if _, err := setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_SIGN_IN": "maybe"})); err == nil {
+		t.Error("LINKKEYS_SIGN_IN=maybe was accepted")
+	}
+
 	cfg, err = setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_RP_ADDR": "10.0.0.5:9000"}))
 	if err != nil || cfg.LinkKeys.RPAddr != "10.0.0.5:9000" {
 		t.Errorf("explicit port: %v, %v", cfg, err)

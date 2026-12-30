@@ -3,9 +3,11 @@ package user
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -547,5 +549,111 @@ func TestNew_DefaultsNowToTimeNow(t *testing.T) {
 
 	if u.CreatedAt.Before(before) || u.CreatedAt.After(after) {
 		t.Errorf("CreatedAt %v outside [%v, %v] — Now hook did not default to time.Now", u.CreatedAt, before, after)
+	}
+}
+
+// A member who signs in with LinkKeys alone has a row keyed by their
+// LinkKeys account. Outside this package it shows as LinkKeysAccount, never
+// as a Slack ID.
+func TestUpsertFromLinkKeys(t *testing.T) {
+	ctx := context.Background()
+	s := New(openTempDB(t), nil)
+	const account = "11111111-1111-4111-8111-111111111111@catalystlinkkeys.com"
+
+	u, err := s.UpsertFromLinkKeys(ctx, account, "Foo", "foo@example.org")
+	if err != nil {
+		t.Fatalf("UpsertFromLinkKeys: %v", err)
+	}
+	if u.LinkKeysAccount != account || u.SlackUserID != "" || u.SlackTeamID != "" || u.Email != "foo@example.org" || u.Name != "Foo" {
+		t.Fatalf("user = %+v", u)
+	}
+	if err := s.SetRoles(ctx, u.ID, []string{"ai-dev"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Again: the same row, profile refreshed, roles kept.
+	again, err := s.UpsertFromLinkKeys(ctx, account, "Foo B.", "")
+	if err != nil {
+		t.Fatalf("second upsert: %v", err)
+	}
+	if again.ID != u.ID || again.Name != "Foo B." || again.Email != "" || len(again.Roles) != 1 {
+		t.Errorf("second upsert = %+v", again)
+	}
+
+	// Every read path hides the key.
+	for name, get := range map[string]func() (*User, error){
+		"Get":    func() (*User, error) { return s.Get(ctx, u.ID) },
+		"Lookup": func() (*User, error) { return s.Lookup(ctx, strconv.FormatInt(u.ID, 10)) },
+		"Search": func() (*User, error) {
+			all, err := s.Search(ctx, "Foo")
+			if err != nil || len(all) != 1 {
+				return nil, fmt.Errorf("search: %v, %d rows", err, len(all))
+			}
+			return all[0], nil
+		},
+	} {
+		got, err := get()
+		if err != nil || got.SlackUserID != "" || got.LinkKeysAccount != account {
+			t.Errorf("%s = %+v, %v", name, got, err)
+		}
+	}
+
+	// A Slack member is untouched by any of this.
+	slack, err := s.UpsertFromOIDC(ctx, sampleClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slack.ID == u.ID || slack.LinkKeysAccount != "" || slack.SlackUserID == "" {
+		t.Errorf("slack member = %+v", slack)
+	}
+	if _, err := s.UpsertFromLinkKeys(ctx, "", "x", ""); err == nil {
+		t.Error("an empty account was accepted")
+	}
+}
+
+// Two rows never answer to one address: a LinkKeys sign-in claiming an
+// address a member already has is stored without it.
+func TestUpsertFromLinkKeys_EmailAlreadyTaken(t *testing.T) {
+	ctx := context.Background()
+	s := New(openTempDB(t), nil)
+	slack, err := s.UpsertFromOIDC(ctx, sampleClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.UpsertFromLinkKeys(ctx, "a@x.example", "Mallory", strings.ToUpper(slack.Email))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Email != "" {
+		t.Errorf("email = %q, want none: it is another member's", u.Email)
+	}
+	if got, err := s.GetByEmail(ctx, slack.Email); err != nil || got.ID != slack.ID {
+		t.Errorf("GetByEmail = %+v, %v; want the Slack member", got, err)
+	}
+	// Their own address, kept across sign-ins, is not "taken" by themselves.
+	if u, err = s.UpsertFromLinkKeys(ctx, "a@x.example", "Mallory", "m@x.example"); err != nil || u.Email != "m@x.example" {
+		t.Fatalf("own address: %+v, %v", u, err)
+	}
+	if u, err = s.UpsertFromLinkKeys(ctx, "a@x.example", "Mallory", "m@x.example"); err != nil || u.Email != "m@x.example" {
+		t.Errorf("own address again: %+v, %v", u, err)
+	}
+}
+
+func TestLookup_ByIDOrEmail(t *testing.T) {
+	ctx := context.Background()
+	s := New(openTempDB(t), nil)
+	u, err := s.UpsertFromOIDC(ctx, sampleClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{strconv.FormatInt(u.ID, 10), u.Email, " " + strings.ToUpper(u.Email) + " "} {
+		if got, err := s.Lookup(ctx, ref); err != nil || got.ID != u.ID {
+			t.Errorf("Lookup(%q) = %+v, %v", ref, got, err)
+		}
+	}
+	for _, ref := range []string{"999", "0", "-1", "nobody@example.com", ""} {
+		if _, err := s.Lookup(ctx, ref); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Lookup(%q): err = %v, want ErrNotFound", ref, err)
+		}
 	}
 }

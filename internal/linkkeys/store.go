@@ -39,7 +39,10 @@ func (i Identity) String() string { return subject(i.LKUserID, i.Domain) }
 // pending is a human check in flight. The fields after ExpiresAt are set
 // once the callback has verified it.
 type pending struct {
-	Handle     string
+	Handle string
+	// Login is set for a sign-in, which has no session yet; SessionID is
+	// then empty. Otherwise the check belongs to SessionID.
+	Login      bool
 	SessionID  string
 	Nonce      string
 	HomeDomain string
@@ -52,8 +55,11 @@ type pending struct {
 
 // result is what a verified callback established.
 type result struct {
-	LKUserID      string
-	DisplayName   string
+	LKUserID    string
+	DisplayName string
+	// Email is the address the home domain verified, for a sign-in. Empty
+	// when it verified none, and always for a human check.
+	Email         string
 	HumanUntil    time.Time
 	Ticket        []byte
 	TicketExpires time.Time
@@ -176,10 +182,14 @@ func (s *Store) start(ctx context.Context, p pending) error {
 			`DELETE FROM linkkeys_pending WHERE expires_at < ?`, s.now().Unix()); err != nil {
 			return fmt.Errorf("linkkeys: prune pending: %w", err)
 		}
+		mode, sessionID := 0, sql.NullString{String: p.SessionID, Valid: true}
+		if p.Login {
+			mode, sessionID = 1, sql.NullString{}
+		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO linkkeys_pending (handle, session_id, stage, nonce, home_domain, api_base, return_to, expires_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.Handle, p.SessionID, stageStarted, p.Nonce, p.HomeDomain, p.APIBase, p.ReturnTo, p.ExpiresAt.Unix()); err != nil {
+			`INSERT INTO linkkeys_pending (handle, mode, session_id, stage, nonce, home_domain, api_base, return_to, expires_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.Handle, mode, sessionID, stageStarted, p.Nonce, p.HomeDomain, p.APIBase, p.ReturnTo, p.ExpiresAt.Unix()); err != nil {
 			return fmt.Errorf("linkkeys: insert pending: %w", err)
 		}
 		return nil
@@ -200,12 +210,17 @@ func (s *Store) take(ctx context.Context, handle string) (*pending, error) {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return errNoPending
 		}
-		var expires int64
+		var (
+			expires   int64
+			mode      int
+			sessionID sql.NullString
+		)
 		if err := tx.QueryRowContext(ctx,
-			`SELECT session_id, nonce, home_domain, api_base, return_to, expires_at FROM linkkeys_pending WHERE handle = ?`,
-			handle).Scan(&p.SessionID, &p.Nonce, &p.HomeDomain, &p.APIBase, &p.ReturnTo, &expires); err != nil {
+			`SELECT mode, session_id, nonce, home_domain, api_base, return_to, expires_at FROM linkkeys_pending WHERE handle = ?`,
+			handle).Scan(&mode, &sessionID, &p.Nonce, &p.HomeDomain, &p.APIBase, &p.ReturnTo, &expires); err != nil {
 			return fmt.Errorf("linkkeys: select pending: %w", err)
 		}
+		p.Login, p.SessionID = mode == 1, sessionID.String
 		p.ExpiresAt = time.Unix(expires, 0).UTC()
 		return nil
 	})
@@ -220,9 +235,9 @@ func (s *Store) verified(ctx context.Context, handle string, r result) error {
 	return s.db.WithWriteTx(ctx, func(tx db.Tx) error {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE linkkeys_pending
-			 SET stage = ?, lk_user_id = ?, display_name = ?, human_until = ?, ticket = ?, ticket_expires_at = ?
+			 SET stage = ?, lk_user_id = ?, display_name = ?, email = ?, human_until = ?, ticket = ?, ticket_expires_at = ?
 			 WHERE handle = ? AND stage = ?`,
-			stageVerified, r.LKUserID, r.DisplayName, r.HumanUntil.Unix(), r.Ticket, r.TicketExpires.Unix(),
+			stageVerified, r.LKUserID, r.DisplayName, r.Email, r.HumanUntil.Unix(), r.Ticket, r.TicketExpires.Unix(),
 			handle, stageTaken)
 		if err != nil {
 			return fmt.Errorf("linkkeys: update pending: %w", err)
@@ -234,24 +249,40 @@ func (s *Store) verified(ctx context.Context, handle string, r result) error {
 	})
 }
 
-// verifiedFor returns a verified check, only to the session that started it.
+// verifiedFor returns a verified human check, only to the session that
+// started it. A sign-in is never returned: it has no session to match.
 func (s *Store) verifiedFor(ctx context.Context, handle, sessionID string) (*pending, error) {
-	p := pending{Handle: handle, SessionID: sessionID}
-	var expires, until, ticketExpires int64
+	return s.verifiedRow(ctx, handle, `mode = 0 AND session_id = ?`, sessionID)
+}
+
+// verifiedLogin returns a verified sign-in. The handle is the whole claim to
+// it: it was set, HttpOnly, in the browser that started the sign-in.
+func (s *Store) verifiedLogin(ctx context.Context, handle string) (*pending, error) {
+	return s.verifiedRow(ctx, handle, `mode = 1 AND ? = ''`, "")
+}
+
+func (s *Store) verifiedRow(ctx context.Context, handle, where, arg string) (*pending, error) {
+	p := pending{Handle: handle}
+	var (
+		expires, until, ticketExpires int64
+		mode                          int
+		sessionID                     sql.NullString
+	)
 	err := s.db.Reader.QueryRowContext(ctx,
-		`SELECT nonce, home_domain, api_base, return_to, expires_at,
-		        lk_user_id, display_name, human_until, ticket, ticket_expires_at
+		`SELECT mode, session_id, nonce, home_domain, api_base, return_to, expires_at,
+		        lk_user_id, display_name, email, human_until, ticket, ticket_expires_at
 		 FROM linkkeys_pending
-		 WHERE handle = ? AND session_id = ? AND stage = ? AND expires_at >= ?`,
-		handle, sessionID, stageVerified, s.now().Unix()).Scan(
-		&p.Nonce, &p.HomeDomain, &p.APIBase, &p.ReturnTo, &expires,
-		&p.LKUserID, &p.DisplayName, &until, &p.Ticket, &ticketExpires)
+		 WHERE handle = ? AND `+where+` AND stage = ? AND expires_at >= ?`,
+		handle, arg, stageVerified, s.now().Unix()).Scan(
+		&mode, &sessionID, &p.Nonce, &p.HomeDomain, &p.APIBase, &p.ReturnTo, &expires,
+		&p.LKUserID, &p.DisplayName, &p.Email, &until, &p.Ticket, &ticketExpires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNoPending
 	}
 	if err != nil {
 		return nil, fmt.Errorf("linkkeys: select pending: %w", err)
 	}
+	p.Login, p.SessionID = mode == 1, sessionID.String
 	p.ExpiresAt = time.Unix(expires, 0).UTC()
 	p.HumanUntil = time.Unix(until, 0).UTC()
 	p.TicketExpires = time.Unix(ticketExpires, 0).UTC()
@@ -267,7 +298,8 @@ func (s *Store) dropPending(ctx context.Context, handle string) error {
 
 // settle ends a verified check: the session now holds its decision, and the
 // check is gone. With link set, the account is first linked to the member
-// (ErrLinkConflict leaves everything as it was, the check included).
+// (ErrLinkConflict leaves everything as it was, the check included). For a
+// sign-in, p.SessionID is the session just made for it.
 func (s *Store) settle(ctx context.Context, p *pending, userID int64, link bool) error {
 	if link {
 		if err := s.Link(ctx, userID, p.LKUserID, p.HomeDomain); err != nil {
@@ -276,8 +308,8 @@ func (s *Store) settle(ctx context.Context, p *pending, userID int64, link bool)
 	}
 	return s.db.WithWriteTx(ctx, func(tx db.Tx) error {
 		res, err := tx.ExecContext(ctx,
-			`DELETE FROM linkkeys_pending WHERE handle = ? AND session_id = ? AND stage = ?`,
-			p.Handle, p.SessionID, stageVerified)
+			`DELETE FROM linkkeys_pending WHERE handle = ? AND stage = ?`,
+			p.Handle, stageVerified)
 		if err != nil {
 			return fmt.Errorf("linkkeys: delete pending: %w", err)
 		}

@@ -878,3 +878,23 @@ a.slack-btn {
   line-height: 1.5;
   word-break: break-all;
 }
+
+/* LinkKeys sign-in form (rendered only when the server offers it) */
+.lk-form { display: flex; flex-direction: column; gap: 8px; margin: 0; }
+.lk-or {
+  display: flex; align-items: center; gap: 10px;
+  font-family: var(--font-mono); font-size: 11px; color: var(--fg-dim);
+}
+.lk-or::before, .lk-or::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.lk-input {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--fg-max);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 10px 12px;
+}
+.lk-input:focus { outline: none; border-color: var(--border-strong); }
+.lk-hint { font-family: var(--font-mono); font-size: 11px; color: var(--fg-dim); margin: 0; }
+.lk-hint.lk-err { color: var(--term-error); }

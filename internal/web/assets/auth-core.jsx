@@ -97,6 +97,30 @@ function WhySlack() {
   );
 }
 
+// ── LinkKeys sign-in ────────────────────────────────────────────────────────
+// Shown only when /auth/me says the server offers it (linkkeys_sign_in). A
+// plain same-origin POST form: the server checks the Origin header and
+// drives the round-trip, as it does for Slack.
+function LinkKeysSignIn({ enabled, returnTo, badAccount }) {
+  if (!enabled) return null;
+  return (
+    <form method="POST" action="/auth/linkkeys/login" className="lk-form">
+      <div className="lk-or"><span>or</span></div>
+      {returnTo && <input type="hidden" name="return_to" value={returnTo} />}
+      <input name="account" className="lk-input" aria-label="Your LinkKeys account"
+             placeholder="name@your-linkkeys-domain" required
+             autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+      {badAccount && (
+        <p className="lk-hint lk-err" role="alert">
+          That doesn't look like a LinkKeys account. Enter it as name@domain.
+        </p>
+      )}
+      <button type="submit" className="btn-ghost">Continue with LinkKeys</button>
+      <p className="lk-hint">For people a Forge member has vouched for in LinkKeys. No Slack account needed.</p>
+    </form>
+  );
+}
+
 function JoinLink() {
   return (
     <p className="join-link">
@@ -231,7 +255,7 @@ function useAuthFlow(initialState, hostApp) {
 
 // ── State content (the inner body) — reusable across all 3 variants ─────────
 function StateContent({ flow, app, host, withAscii, layout }) {
-  const { state, stepIdx, countdown, startConnecting } = flow;
+  const { state, stepIdx, countdown, startConnecting, linkkeys, returnTo, badAccount } = flow;
   const appInfo = APPS[host] || APPS['deuce.forgeutah.tech'];
 
   // LOGGED-OUT
@@ -240,6 +264,7 @@ function StateContent({ flow, app, host, withAscii, layout }) {
       <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         {host && <DestRow host={host} />}
         <SlackButton onClick={startConnecting} />
+        <LinkKeysSignIn enabled={linkkeys} returnTo={returnTo} badAccount={badAccount} />
         <WhySlack />
         <JoinLink />
       </div>
@@ -401,4 +426,4 @@ function StateContent({ flow, app, host, withAscii, layout }) {
 }
 
 // expose to other scripts
-Object.assign(window, { useAuthFlow, StateContent, APPS, FLOW_STEPS, SlackGlyph, SlackButton, JoinLink, WhySlack, DestRow, ForgeMark });
+Object.assign(window, { useAuthFlow, StateContent, APPS, FLOW_STEPS, SlackGlyph, SlackButton, JoinLink, WhySlack, DestRow, ForgeMark, LinkKeysSignIn });

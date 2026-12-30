@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	regularrp "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go"
 	api "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go/generated"
@@ -26,6 +28,10 @@ import (
 // StartPath is where the proxy sends a member whose session needs the human
 // check, with ?return_to= naming where they were going.
 const StartPath = "/auth/linkkeys/start"
+
+// LoginPath is where the sign-in page posts a LinkKeys account to sign in
+// with it. Served only when LinkKeys sign-in is on.
+const LoginPath = "/auth/linkkeys/login"
 
 // pendingCookieName names the cookie holding the handle of a check in
 // flight. The __Host- prefix pins it to the auth host. It is SameSite=None,
@@ -94,6 +100,9 @@ func (h *Handlers) Mount(mux *http.ServeMux, start, callback *httplog.RateLimite
 		return httplog.RateLimitMiddleware(l, f)
 	}
 	mux.Handle("GET "+StartPath, limit(start, h.HandleStart))
+	if h.lk.SignIn {
+		mux.Handle("POST "+LoginPath, limit(start, h.HandleLogin))
+	}
 	// The home domain returns with a POST. A GET is accepted too, as the
 	// LinkKeys SDK does, for home domains a release behind.
 	mux.Handle("POST /auth/linkkeys/callback", limit(callback, h.HandleCallback))
@@ -158,6 +167,39 @@ func (h *Handlers) HandleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.begin(w, r, pending{SessionID: sessionID, HomeDomain: home, ReturnTo: returnTo}, username)
+}
+
+// HandleLogin (POST /auth/linkkeys/login, form fields account and
+// return_to) starts a sign-in with LinkKeys alone: no Slack session before,
+// and none needed after. The person is sent to their home domain like a
+// member taking the human check, and for the same decision. Being vouched
+// for by the RP domain is what makes them a member, as being in the Slack
+// workspace does on the other path.
+//
+// A POST with an Origin check, where HandleStart is a GET: this one ends in
+// a new session, and another site that could start it could sign a visitor
+// in to an account of its choosing.
+func (h *Handlers) HandleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Origin") != "https://"+h.cfg.AuthHost {
+		httplog.FromContext(r.Context()).Warn("linkkeys/login: origin mismatch", "got", r.Header.Get("Origin"))
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	returnTo := h.returnTo(r.PostFormValue("return_to"))
+	username, home := parseAccount(r.PostFormValue("account"))
+	if home == "" {
+		http.Redirect(w, r, "/?error=linkkeys_account&return_to="+url.QueryEscape(returnTo), http.StatusSeeOther)
+		return
+	}
+	h.begin(w, r, pending{Login: true, HomeDomain: home, ReturnTo: returnTo}, username)
+}
+
+// begin has the RP server sign a request, records the round-trip, and sends
+// the browser to the home domain. p says whose it is and where it ends.
+func (h *Handlers) begin(w http.ResponseWriter, r *http.Request, p pending, username string) {
+	logger := httplog.FromContext(r.Context())
+	home, returnTo := p.HomeDomain, p.ReturnTo
 	handle, err1 := randomToken()
 	nonce, err2 := randomToken()
 	if err := errors.Join(err1, err2); err != nil {
@@ -170,13 +212,24 @@ func (h *Handlers) HandleStart(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	origin := homeOrigin(ctx, h.dns, home)
 
-	party := api.VerifyingPartyRpDomain
+	rpDomain, homeDomain := api.VerifyingPartyRpDomain, api.VerifyingPartyHomeDomain
+	claims := &api.ClaimRequest{Required: []api.RequestedClaim{{
+		ClaimType: claimIsHuman, Datatype: api.ClaimValueTypeBool, VerifiedBy: &rpDomain,
+	}}}
+	if p.Login {
+		// A new member needs something to be called and, if they have
+		// one, an address. Neither is required: a sign-in does not fail
+		// for want of an email. One the home domain did not verify is
+		// not wanted at all.
+		claims.Optional = []api.RequestedClaim{
+			{ClaimType: claimEmail, Datatype: api.ClaimValueTypeEmail, VerifiedBy: &homeDomain},
+			{ClaimType: claimEmailVerified, Datatype: api.ClaimValueTypeBool, VerifiedBy: &homeDomain},
+		}
+	}
 	signed, err := h.rp.SignRequest(ctx, api.RpSignRequest{
-		CallbackUrl: h.callbackURL(),
-		Nonce:       nonce,
-		RequestedClaims: &api.ClaimRequest{Required: []api.RequestedClaim{{
-			ClaimType: claimIsHuman, Datatype: api.ClaimValueTypeBool, VerifiedBy: &party,
-		}}},
+		CallbackUrl:     h.callbackURL(),
+		Nonce:           nonce,
+		RequestedClaims: claims,
 	})
 	if err != nil {
 		logger.Error("linkkeys/start: sign-request", "error", err.Error())
@@ -190,15 +243,13 @@ func (h *Handlers) HandleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.start(r.Context(), pending{
-		Handle: handle, SessionID: sessionID, Nonce: nonce, HomeDomain: home,
-		APIBase: origin, ReturnTo: returnTo, ExpiresAt: h.now().Add(pendingLifetime),
-	}); err != nil {
+	p.Handle, p.Nonce, p.APIBase, p.ExpiresAt = handle, nonce, origin, h.now().Add(pendingLifetime)
+	if err := h.store.start(r.Context(), p); err != nil {
 		logger.Error("linkkeys/start: storing the pending check", "error", err.Error())
 		h.failed(w, http.StatusInternalServerError, returnTo)
 		return
 	}
-	logger.Info("linkkeys/start: check started", "user_id", u.ID, "home", home)
+	logger.Info("linkkeys/start: round-trip started", "home", home, "sign_in", p.Login)
 
 	http.SetCookie(w, regularrp.PendingLoginCookie(pendingCookieName, handle, pendingLifetime))
 	hd := w.Header()
@@ -262,20 +313,20 @@ func (h *Handlers) HandleCallback(w http.ResponseWriter, r *http.Request) {
 			writePage(w, http.StatusForbidden, page{
 				Title:    "Not vouched for yet",
 				Message:  "Your LinkKeys sign-in worked, but nobody Forge trusts has vouched for that account yet. Ask a Forge member who knows you to vouch for you in LinkKeys, then try again.",
-				RetryURL: h.startURL(p.ReturnTo),
+				RetryURL: h.retryURL(p),
 			})
 		case errors.Is(err, errRefused):
 			logger.Warn("linkkeys/callback: refused", "error", err.Error(), "home", p.HomeDomain)
-			h.failed(w, http.StatusForbidden, p.ReturnTo)
+			h.failedRetry(w, http.StatusForbidden, h.retryURL(p))
 		default:
 			logger.Error("linkkeys/callback: could not verify", "error", err.Error(), "home", p.HomeDomain)
-			h.failed(w, http.StatusBadGateway, p.ReturnTo)
+			h.failedRetry(w, http.StatusBadGateway, h.retryURL(p))
 		}
 		return
 	}
 	if err := h.store.verified(r.Context(), p.Handle, *res); err != nil {
 		logger.Error("linkkeys/callback: storing the result", "error", err.Error())
-		h.failed(w, http.StatusInternalServerError, p.ReturnTo)
+		h.failedRetry(w, http.StatusInternalServerError, h.retryURL(p))
 		return
 	}
 	http.Redirect(w, r, "/auth/linkkeys/finish", http.StatusSeeOther)
@@ -388,8 +439,53 @@ func (h *Handlers) verify(ctx context.Context, p *pending, token string) (*resul
 	if a.DisplayName != nil {
 		res.DisplayName = *a.DisplayName
 	}
+	if p.Login {
+		res.Email = h.verifiedEmail(ctx, a.Domain, a.UserId, info.Claims)
+	}
 	return res, nil
 }
+
+const (
+	claimEmail         = "email"
+	claimEmailVerified = "email_verified"
+)
+
+// verifiedEmail returns the address in the claims, provided the account's
+// home domain verified it: an email claim and an email_verified claim saying
+// true, both carrying that domain's valid signature. Anything short of that
+// is no address, which a sign-in can do without.
+func (h *Handlers) verifiedEmail(ctx context.Context, home, id string, claims []api.Claim) string {
+	var email, flag *api.Claim
+	for i, c := range claims {
+		switch {
+		case c.UserId != id:
+		case c.ClaimType == claimEmail && email == nil:
+			email = &claims[i]
+		case c.ClaimType == claimEmailVerified && flag == nil:
+			flag = &claims[i]
+		}
+	}
+	if email == nil || flag == nil || string(flag.ClaimValue) != "true" {
+		return ""
+	}
+	addr := string(email.ClaimValue)
+	if len(addr) > 254 || !emailRe.MatchString(addr) {
+		return ""
+	}
+	resp, err := h.rp.VerifyClaims(ctx, api.RpVerifyClaimsRequest{
+		SubjectDomain: home, UserId: id, Claims: []api.Claim{*email, *flag},
+	})
+	if err != nil || len(resp.Checks) != 2 ||
+		resp.Checks[0].ClaimId != email.ClaimId || resp.Checks[1].ClaimId != flag.ClaimId ||
+		!regularrp.VerifiedBy(resp.Checks[0], home) || !regularrp.VerifiedBy(resp.Checks[1], home) {
+		return ""
+	}
+	return strings.ToLower(addr)
+}
+
+// emailRe is loose on purpose: it keeps out what could not be an address or
+// could break a header, and leaves the rest to the domain that verified it.
+var emailRe = regexp.MustCompile(`^[^\s@<>,;"\x00-\x1f\x7f]+@[^\s@<>,;"\x00-\x1f\x7f]+\.[^\s@<>,;"\x00-\x1f\x7f]+$`)
 
 // HandleFinish (GET /auth/linkkeys/finish) is the same-site end of the trip:
 // the session cookie is on this request, and the verified check is released
@@ -399,6 +495,14 @@ func (h *Handlers) verify(ctx context.Context, p *pending, token string) (*resul
 // decision and the member goes on to where they were headed. When the member
 // has linked none yet, they are asked to confirm the link first.
 func (h *Handlers) HandleFinish(w http.ResponseWriter, r *http.Request) {
+	if h.lk.SignIn {
+		if c, err := r.Cookie(pendingCookieName); err == nil && c.Value != "" {
+			if p, err := h.store.verifiedLogin(r.Context(), c.Value); err == nil {
+				h.finishLogin(w, r, p)
+				return
+			}
+		}
+	}
 	u, p, ok := h.claim(w, r)
 	if !ok {
 		return
@@ -429,6 +533,68 @@ func (h *Handlers) HandleFinish(w http.ResponseWriter, r *http.Request) {
 			DisplayName: p.DisplayName, Account: subject(p.LKUserID, p.HomeDomain), Member: memberLabel(u),
 		})
 	}
+}
+
+// finishLogin ends a sign-in: it finds or makes the member the LinkKeys
+// account belongs to and gives the browser a session, which starts out
+// holding the human decision the sign-in just earned.
+//
+// An account some member linked for the human check signs in as that member.
+// Any other becomes a member of its own, known by the account alone: no
+// Slack identity, no roles, and an email only if the home domain verified
+// one that no other member has.
+func (h *Handlers) finishLogin(w http.ResponseWriter, r *http.Request, p *pending) {
+	logger := httplog.FromContext(r.Context())
+	ctx := r.Context()
+	retry := h.retryURL(p)
+	account := subject(p.LKUserID, p.HomeDomain)
+
+	var u *user.User
+	owner, err := h.store.ownerOf(ctx, p.LKUserID, p.HomeDomain)
+	if err == nil {
+		if u, err = h.users.Get(ctx, owner); err == nil && u.LinkKeysAccount == "" {
+			// A Slack member's linked account: their profile is Slack's.
+			err = h.users.TouchLastLogin(ctx, u.ID)
+		}
+	}
+	link := false
+	if errors.Is(err, ErrNotLinked) || (err == nil && u.LinkKeysAccount != "") {
+		name := cleanName(p.DisplayName)
+		if name == "" {
+			name = "LinkKeys member"
+		}
+		u, err = h.users.UpsertFromLinkKeys(ctx, account, name, p.Email)
+		link = true
+	}
+	if err != nil {
+		logger.Error("linkkeys/login: member", "error", err.Error())
+		h.failedRetry(w, http.StatusInternalServerError, retry)
+		return
+	}
+
+	sess, err := h.sessions.Create(ctx, u.ID, r.Header.Get("User-Agent"), httplog.ClientIP(r))
+	if err != nil {
+		logger.Error("linkkeys/login: session create", "error", err.Error(), "user_id", u.ID)
+		h.failedRetry(w, http.StatusInternalServerError, retry)
+		return
+	}
+	p.SessionID = sess.ID
+	if err := h.store.settle(ctx, p, u.ID, link); err != nil {
+		// Without the sign-in settled there is no sign-in: take the
+		// session back rather than leave one nobody was handed.
+		if delErr := h.sessions.Delete(ctx, sess.ID); delErr != nil {
+			logger.Error("linkkeys/login: deleting the session", "error", delErr.Error())
+		}
+		logger.Error("linkkeys/login: settling", "error", err.Error(), "user_id", u.ID)
+		clearPending(w)
+		h.failedRetry(w, http.StatusInternalServerError, retry)
+		return
+	}
+	logger.Info("linkkeys/login: sign-in succeeded",
+		"user_id", u.ID, "account", account, "session_id", httplog.SessionID(sess.ID))
+	clearPending(w)
+	session.Set(w, sess.ID, sess.ExpiresAt, h.cfg.CookieDomain)
+	http.Redirect(w, r, h.returnTo(p.ReturnTo), http.StatusSeeOther)
 }
 
 // HandleConfirm (POST /auth/linkkeys/confirm) is the member saying yes to
@@ -518,14 +684,28 @@ func (h *Handlers) abandon(w http.ResponseWriter, r *http.Request, p *pending, p
 // failed writes the page for a check that did not complete. It says no more
 // than that: the log has the reason.
 func (h *Handlers) failed(w http.ResponseWriter, status int, returnTo string) {
-	pg := page{
-		Title:   "Human check did not complete",
-		Message: "Something went wrong on the way through LinkKeys. Nothing was changed.",
-	}
+	retry := ""
 	if returnTo != "" {
-		pg.RetryURL = h.startURL(returnTo)
+		retry = h.startURL(returnTo)
 	}
-	writePage(w, status, pg)
+	h.failedRetry(w, status, retry)
+}
+
+func (h *Handlers) failedRetry(w http.ResponseWriter, status int, retryURL string) {
+	writePage(w, status, page{
+		Title:    "LinkKeys did not complete",
+		Message:  "Something went wrong on the way through LinkKeys. Nothing was changed.",
+		RetryURL: retryURL,
+	})
+}
+
+// retryURL is where a round-trip that failed can be started again: the
+// sign-in page for a sign-in, the check's start for a check.
+func (h *Handlers) retryURL(p *pending) string {
+	if p.Login {
+		return "/?return_to=" + url.QueryEscape(h.returnTo(p.ReturnTo))
+	}
+	return h.startURL(p.ReturnTo)
 }
 
 func (h *Handlers) callbackURL() string {
@@ -561,6 +741,22 @@ func parseAccount(raw string) (username, domain string) {
 		return "", ""
 	}
 	return username, domain
+}
+
+// cleanName makes a display name from another domain fit to store and to
+// send upstream in a header: no control characters, and not endless.
+func cleanName(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > 120 {
+		s = string(r[:120])
+	}
+	return s
 }
 
 func memberLabel(u *user.User) string {

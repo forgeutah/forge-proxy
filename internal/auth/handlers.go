@@ -35,6 +35,10 @@ type Handler struct {
 	OIDC     *OIDC
 	Users    *user.Store
 	Sessions *session.Store
+
+	// LinkKeysSignIn tells the sign-in page, through /auth/me, to offer
+	// signing in with LinkKeys. Set before serving.
+	LinkKeysSignIn bool
 }
 
 // NewHandler is the convenience constructor. Keeping the dependencies on
@@ -86,6 +90,9 @@ type meResponse struct {
 	// the admin CLI as "roles", but end users see them as tags.
 	Tags []string    `json:"tags,omitempty"`
 	Apps []meAppInfo `json:"apps,omitempty"`
+	// LinkKeysSignIn is true when a person may sign in with LinkKeys
+	// instead of Slack; the page then shows the form for it.
+	LinkKeysSignIn bool `json:"linkkeys_sign_in,omitempty"`
 	// Build is always populated (even for signed-out callers) so the
 	// React app can display the running binary's version in the footer
 	// without a separate fetch. See internal/buildinfo for provenance.
@@ -116,7 +123,7 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 
-	resp := meResponse{SignedIn: false, Build: buildinfo.Get()}
+	resp := meResponse{SignedIn: false, Build: buildinfo.Get(), LinkKeysSignIn: h.LinkKeysSignIn}
 
 	id, ok := session.Read(r)
 	if !ok {

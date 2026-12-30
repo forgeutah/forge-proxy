@@ -386,7 +386,8 @@ func run() error {
 			Cfg: cfg, RP: rp, Store: lkStore, Users: users, Sessions: sessions,
 		}).Mount(authMux, loginLimiter, callbackLimiter)
 		humanGate = linkkeys.NewGate(lk, rp, lkStore, nil)
-		slog.Info("linkkeys human check enabled", "rp", lk.RPAddr, "rp_domain", lk.RPDomain, "app", lk.AppID)
+		authH.LinkKeysSignIn = lk.SignIn
+		slog.Info("linkkeys human check enabled", "rp", lk.RPAddr, "rp_domain", lk.RPDomain, "app", lk.AppID, "sign_in", lk.SignIn)
 	}
 
 	// The web handler owns "/" and must be registered after the more

@@ -95,6 +95,10 @@ function AuthApp() {
     stepIdx: -1,
     countdown: 0,
     startConnecting,
+    linkkeys: !!(me && me.linkkeys_sign_in),
+    returnTo,
+    // The server sends a mistyped LinkKeys account back here.
+    badAccount: new URLSearchParams(window.location.search).get('error') === 'linkkeys_account',
   };
   return <VariantCard flow={flow} host={displayHost} withAscii={true} build={me ? me.build : null} />;
 }
