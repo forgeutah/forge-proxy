@@ -12,13 +12,17 @@ var (
 
 const testAppAccount = "0198c3de-371b-7191-b62f-e080c07ba053"
 
+// testSecret is the secret half of a token. It appears in no error message.
+var testSecret = strings.Repeat("s3cr3t-", 6) + "x"
+
+var testToken = testAppAccount + "." + testSecret
+
 func linkKeysEnv(t *testing.T, extra map[string]string) map[string]string {
 	env := validEnv(t)
 	env["LINKKEYS_RP_ADDR"] = "linkkeys.forgeutah.tech"
 	env["LINKKEYS_RP_FINGERPRINTS"] = fpA + ", " + strings.ToUpper(fpB)
-	env["LINKKEYS_RP_API_KEY"] = "secret-api-key"
+	env["LINKKEYS_RP_API_KEY"] = testToken
 	env["LINKKEYS_RP_DOMAIN"] = "ForgeUtah.tech"
-	env["LINKKEYS_APP_ACCOUNT_ID"] = strings.ToUpper(testAppAccount)
 	env["LINKKEYS_APP_ID"] = "forge-proxy"
 	for k, v := range extra {
 		env[k] = v
@@ -29,7 +33,7 @@ func linkKeysEnv(t *testing.T, extra map[string]string) map[string]string {
 func TestLinkKeys_OffByDefault(t *testing.T) {
 	// The other LINKKEYS_* variables alone do not switch it on.
 	env := validEnv(t)
-	env["LINKKEYS_RP_API_KEY"] = "secret-api-key"
+	env["LINKKEYS_RP_API_KEY"] = testToken
 	cfg, err := setEnv(t, env)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -75,19 +79,57 @@ func TestLinkKeys_Load(t *testing.T) {
 	}
 }
 
+// The account id is the first half of the token: an operator who has the
+// token does not also have to find the UUID.
+func TestLinkKeys_AccountIDComesFromTheToken(t *testing.T) {
+	cfg, err := setEnv(t, linkKeysEnv(t, nil))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LinkKeys.AppAccountID != testAppAccount || !cfg.LinkKeys.TokenWellFormed() {
+		t.Errorf("AppAccountID = %q, well-formed = %v", cfg.LinkKeys.AppAccountID, cfg.LinkKeys.TokenWellFormed())
+	}
+
+	// Given as well, and the same (in any case): fine.
+	if _, err := setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_APP_ACCOUNT_ID": strings.ToUpper(testAppAccount)})); err != nil {
+		t.Errorf("matching LINKKEYS_APP_ACCOUNT_ID: %v", err)
+	}
+
+	// An old short-prefix token carries no account id, so it is needed.
+	legacy := "0a1b2c3d." + testSecret
+	if _, err := setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_RP_API_KEY": legacy})); err == nil {
+		t.Error("a legacy token with no LINKKEYS_APP_ACCOUNT_ID was accepted")
+	}
+	cfg, err = setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_RP_API_KEY": legacy, "LINKKEYS_APP_ACCOUNT_ID": testAppAccount}))
+	if err != nil || cfg.LinkKeys.AppAccountID != testAppAccount || !cfg.LinkKeys.TokenWellFormed() {
+		t.Errorf("legacy token with its account id: %v", err)
+	}
+
+	// A malformed token beside an explicit account id still starts, so
+	// that a bad paste cannot take the whole proxy down. It is reported as
+	// not well-formed, which main logs.
+	cfg, err = setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_RP_API_KEY": "abcdefgh" + testToken, "LINKKEYS_APP_ACCOUNT_ID": testAppAccount}))
+	if err != nil || cfg.LinkKeys.TokenWellFormed() {
+		t.Errorf("malformed token with an explicit account id: err = %v, well-formed = %v", err, cfg != nil && cfg.LinkKeys.TokenWellFormed())
+	}
+}
+
 func TestLinkKeys_Invalid(t *testing.T) {
 	cases := map[string]struct {
 		env  map[string]string
 		want string
 	}{
-		"short fingerprint":  {map[string]string{"LINKKEYS_RP_FINGERPRINTS": "abc123"}, "is not a fingerprint"},
-		"no api key":         {map[string]string{"LINKKEYS_RP_API_KEY": ""}, "LINKKEYS_RP_API_KEY is required"},
-		"no rp domain":       {map[string]string{"LINKKEYS_RP_DOMAIN": ""}, "LINKKEYS_RP_DOMAIN is required"},
-		"rp domain is a url": {map[string]string{"LINKKEYS_RP_DOMAIN": "https://forgeutah.tech"}, "is not a domain name"},
-		"bad port":           {map[string]string{"LINKKEYS_RP_ADDR": "host:notaport"}, "LINKKEYS_RP_ADDR"},
-		"no app account":     {map[string]string{"LINKKEYS_APP_ACCOUNT_ID": ""}, "LINKKEYS_APP_ACCOUNT_ID is required"},
-		"app account a name": {map[string]string{"LINKKEYS_APP_ACCOUNT_ID": "forge-proxy"}, "is not a UUID"},
-		"no app id":          {map[string]string{"LINKKEYS_APP_ID": ""}, "LINKKEYS_APP_ID is required"},
+		"short fingerprint":    {map[string]string{"LINKKEYS_RP_FINGERPRINTS": "abc123"}, "is not a fingerprint"},
+		"no api key":           {map[string]string{"LINKKEYS_RP_API_KEY": ""}, "LINKKEYS_RP_API_KEY is required"},
+		"no rp domain":         {map[string]string{"LINKKEYS_RP_DOMAIN": ""}, "LINKKEYS_RP_DOMAIN is required"},
+		"rp domain is a url":   {map[string]string{"LINKKEYS_RP_DOMAIN": "https://forgeutah.tech"}, "is not a domain name"},
+		"bad port":             {map[string]string{"LINKKEYS_RP_ADDR": "host:notaport"}, "LINKKEYS_RP_ADDR"},
+		"app account a name":   {map[string]string{"LINKKEYS_APP_ACCOUNT_ID": "forge-proxy"}, "is not a UUID"},
+		"another account's id": {map[string]string{"LINKKEYS_APP_ACCOUNT_ID": "11111111-1111-4111-8111-111111111111"}, "is not the account LINKKEYS_RP_API_KEY belongs to"},
+		// Eight stray characters in front of a good token, as a paste left them.
+		"token with stray characters": {map[string]string{"LINKKEYS_RP_API_KEY": "abcdefgh" + testToken}, "check the token for stray characters"},
+		"token is the secret alone":   {map[string]string{"LINKKEYS_RP_API_KEY": testSecret}, "cannot be read from it"},
+		"no app id":                   {map[string]string{"LINKKEYS_APP_ID": ""}, "LINKKEYS_APP_ID is required"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -95,7 +137,7 @@ func TestLinkKeys_Invalid(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want one containing %q", err, tc.want)
 			}
-			if strings.Contains(err.Error(), "secret-api-key") {
+			if strings.Contains(err.Error(), testSecret) {
 				t.Errorf("error leaks the API key: %v", err)
 			}
 		})
