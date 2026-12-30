@@ -119,13 +119,19 @@ type page struct {
 	RetryURL string
 }
 
+// pageHeaders sets what every page here carries.
+//
+// Referrer-Policy is same-origin, not no-referrer: under no-referrer a
+// browser sends "Origin: null" with a form's POST, even to the page's own
+// host, and the confirmation's Origin check would refuse every member who
+// pressed its button. Nothing is told to another site either way.
 func pageHeaders(w http.ResponseWriter, csp string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
-	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Referrer-Policy", "same-origin")
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; "+csp)
 }
 

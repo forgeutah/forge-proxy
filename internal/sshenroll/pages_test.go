@@ -68,8 +68,10 @@ func TestPages_StrictCSPHolds(t *testing.T) {
 		if !strings.Contains(csp, "default-src 'none'") || strings.Contains(csp, "unsafe") || strings.Contains(csp, "script-src") {
 			t.Errorf("%s: CSP = %q", name, csp)
 		}
-		if w.Header().Get("Referrer-Policy") != "no-referrer" {
-			t.Errorf("%s: Referrer-Policy = %q; the URL holds a one-time token", name, w.Header().Get("Referrer-Policy"))
+		// The URL holds a one-time token, so nothing of it may be told to
+		// another site. But not no-referrer: see writePage.
+		if w.Header().Get("Referrer-Policy") != "same-origin" {
+			t.Errorf("%s: Referrer-Policy = %q, want same-origin", name, w.Header().Get("Referrer-Policy"))
 		}
 		body := w.Body.String()
 		for _, banned := range []string{"<script", " style=", "<style", "javascript:", " onclick="} {
