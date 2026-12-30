@@ -396,9 +396,10 @@ curl https://auth.forgeutah.tech/readyz
 | `CLIENT_IP_HEADER` | optional | Name of a request header in which a trusted proxy in front of this one reports the client's address (`Fly-Client-IP` on Fly.io). When set, that address is used for the per-address sign-in rate limits, the session record, the access log and the `X-Forwarded-For` sent upstream. Leave unset when nothing sits in front: anything that can connect directly could otherwise claim any address. |
 | `SSH_SERVICE_TOKENS` | optional | Enables the [SSH service API](#ssh-service-api-apps-that-run-their-own-ssh-server). `;`-separated `name=token` entries, one per app. Each token must be at least 32 characters and unique. Independent of `SSH_UPSTREAMS`. |
 | `APP_SIGNIN_CLIENTS` | optional | Apps that may sign a member in through their browser and take a session back: `name=uri;name=uri`. See [App sign-in](#app-sign-in-apps-that-are-not-a-browser). Unset, the `/auth/app` routes are not served. |
-| `LINKKEYS_RP_ADDR`, `LINKKEYS_RP_DOMAIN`, `LINKKEYS_RP_API_KEY`, `LINKKEYS_APP_ACCOUNT_ID`, `LINKKEYS_APP_ID` | optional, all five together | Enable the [LinkKeys human check](#linkkeys-human-check). `LINKKEYS_RP_ADDR` switches it on and makes the rest required. An `UPSTREAMS` entry with `\|human` is a startup failure without them. |
+| `LINKKEYS_RP_ADDR`, `LINKKEYS_RP_DOMAIN`, `LINKKEYS_RP_API_KEY`, `LINKKEYS_APP_ID` | optional, all four together | Enable the [LinkKeys human check](#linkkeys-human-check). `LINKKEYS_RP_ADDR` switches it on and makes the rest required. An `UPSTREAMS` entry with `\|human` is a startup failure without them. |
+| `LINKKEYS_APP_ACCOUNT_ID` | optional | The permanent ID of the proxy's application account. Normally read from the token, which starts with it; needed only with an old short-prefix token. |
 | `LINKKEYS_RP_FINGERPRINTS` | optional | Fixes the fingerprints of the LinkKeys domain's signing keys instead of reading them from its `_linkkeys` TXT record. See [the pins](#linkkeys-human-check). |
-| `LINKKEYS_SIGN_IN` | optional | Set to `1` to let people [sign in with LinkKeys alone](#signing-in-with-linkkeys-alone), with no Slack account. Needs the five variables above. |
+| `LINKKEYS_SIGN_IN` | optional | Set to `1` to let people [sign in with LinkKeys alone](#signing-in-with-linkkeys-alone), with no Slack account. Needs the four variables above. |
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | optional (Litestream backup only) | The write-only R2 credential. Consumed by the Litestream sidecar's `litestream.yml`, not by the proxy binary. Omit entirely if you're not running Litestream. See [off-host backup](#off-host-backup-optional-litestream--cloudflare-r2). |
 
 ---
@@ -915,10 +916,16 @@ say. It never sees the graph.
    trust policy are set there, under **Human trust**; see LinkKeys'
    `docs/social-trust.md`.
 2. **An application for the proxy.** In **Admin > Applications** on that
-   server, create an application for Forge Proxy alone and give it API
-   access. Note its token, its permanent account ID and its application ID.
-   Anything else holding the token can pass for the proxy, so do not share
-   the application with another app.
+   server, create an application for Forge Proxy alone (application ID
+   `forge-proxy`, say), then open **Manage application and tokens** and
+   select **Grant API access**. Without that the server answers every call
+   with `Forbidden`. Save the token it shows: it is shown once. Anything
+   else holding the token can pass for the proxy, so do not share the
+   application with another app.
+
+   The token is the account's ID, a dot and 43 characters, 80 in all. The
+   proxy reads the account ID from it, so the application ID is the only
+   other thing to note.
 3. **The pins.** The server must prove one of the domain's signing keys on
    every connection before the proxy sends it anything, the token included.
    By default the proxy reads which keys those are from the `fp=` values of
@@ -941,7 +948,6 @@ say. It never sees the graph.
    LINKKEYS_RP_ADDR=linkkeys.forgeutah.tech:4987
    LINKKEYS_RP_DOMAIN=forgeutah.tech
    LINKKEYS_RP_API_KEY=<the application's token>
-   LINKKEYS_APP_ACCOUNT_ID=<the application's account ID>
    LINKKEYS_APP_ID=<the application's ID>
    ```
 

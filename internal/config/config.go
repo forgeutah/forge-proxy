@@ -134,7 +134,8 @@ type LinkKeys struct {
 	RPAPIKey string
 	// AppAccountID and AppID name that application account: its permanent
 	// account id on the RP domain and its application id. Assertions and
-	// refresh tickets made for any other application are refused.
+	// refresh tickets made for any other application are refused. The
+	// account id is read from the token, which starts with it.
 	AppAccountID string
 	AppID        string
 
@@ -403,6 +404,31 @@ func ValidDomain(s string) bool {
 // uuidRe is a LinkKeys permanent account id.
 var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// tokenRe is a LinkKeys API token: the account's permanent id, a dot, and
+// 43 characters of secret.
+var tokenRe = regexp.MustCompile(`^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.[A-Za-z0-9_-]{43}$`)
+
+// legacyTokenRe is the older kind, with a short prefix in place of the
+// account id.
+var legacyTokenRe = regexp.MustCompile(`^[0-9a-fA-F]{8}\.[A-Za-z0-9_-]{43}$`)
+
+// tokenAccountID returns the account id a LinkKeys API token carries, or ""
+// when the token is not of that form.
+func tokenAccountID(token string) string {
+	if m := tokenRe.FindStringSubmatch(token); m != nil {
+		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
+// TokenWellFormed reports whether the API token has a shape the LinkKeys
+// server can accept. One that has not (a stray character from a paste, a
+// missing half) is refused on every call, and says so only in the server's
+// "Invalid credentials".
+func (l *LinkKeys) TokenWellFormed() bool {
+	return tokenRe.MatchString(l.RPAPIKey) || legacyTokenRe.MatchString(l.RPAPIKey)
+}
+
 // loadLinkKeys reads the LINKKEYS_* variables. LINKKEYS_RP_ADDR switches the
 // feature on; with it unset the rest are ignored and the result is nil.
 // Error messages never include the API key.
@@ -448,12 +474,22 @@ func loadLinkKeys() (*LinkKeys, []string) {
 		errs = append(errs, fmt.Sprintf("LINKKEYS_RP_DOMAIN %q is not a domain name", lk.RPDomain))
 	}
 
+	// The account id is the part of the token before the dot, so it need
+	// not be given twice. LINKKEYS_APP_ACCOUNT_ID remains for a token of
+	// the old short-prefix kind, which does not carry it.
 	lk.AppAccountID = strings.ToLower(strings.TrimSpace(os.Getenv("LINKKEYS_APP_ACCOUNT_ID")))
+	fromKey := tokenAccountID(lk.RPAPIKey)
 	switch {
+	case lk.AppAccountID == "" && fromKey != "":
+		lk.AppAccountID = fromKey
+	case lk.AppAccountID == "" && lk.RPAPIKey != "":
+		errs = append(errs, "LINKKEYS_RP_API_KEY is not a token of the form <account id>.<secret>, so the account id cannot be read from it: check the token for stray characters, or set LINKKEYS_APP_ACCOUNT_ID")
 	case lk.AppAccountID == "":
-		errs = append(errs, "LINKKEYS_APP_ACCOUNT_ID is required when LINKKEYS_RP_ADDR is set (the permanent id of the proxy's application account)")
+		// No token either: that error is already reported above.
 	case !uuidRe.MatchString(lk.AppAccountID):
 		errs = append(errs, fmt.Sprintf("LINKKEYS_APP_ACCOUNT_ID %q is not a UUID", lk.AppAccountID))
+	case fromKey != "" && fromKey != lk.AppAccountID:
+		errs = append(errs, "LINKKEYS_APP_ACCOUNT_ID is not the account LINKKEYS_RP_API_KEY belongs to; unset it and the account is read from the token")
 	}
 
 	lk.AppID = strings.TrimSpace(os.Getenv("LINKKEYS_APP_ID"))

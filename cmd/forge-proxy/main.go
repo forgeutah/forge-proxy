@@ -377,6 +377,10 @@ func run() error {
 	// RP server is reached only when a member uses such an upstream.
 	var humanGate proxy.HumanGate
 	if lk := cfg.LinkKeys; lk != nil {
+		if !lk.TokenWellFormed() {
+			// Not fatal: everything else the proxy does is unaffected.
+			slog.Warn("LINKKEYS_RP_API_KEY is not shaped like a LinkKeys token (<account id>.<43-character secret>); the LinkKeys server will refuse it. Check it for stray characters")
+		}
 		rp, err := linkkeys.NewRP(lk, nil)
 		if err != nil {
 			return err
