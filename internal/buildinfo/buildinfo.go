@@ -4,9 +4,9 @@
 //
 // Two layers of provenance:
 //
-//   - GoReleaser builds (the prod path) inject Version via -ldflags from
-//     the git tag — see .goreleaser.yaml. That's the human-meaningful
-//     answer: "v0.1.2".
+//   - The Fly.io image (the prod path) injects Version via -ldflags from
+//     `git describe` — see Dockerfile.fly and .github/workflows/deploy.yml.
+//     That's the human-meaningful answer: "v0.1.2" or "v0.1.2-3-gabc1234".
 //   - Local `go build` / `go run` (the dev path) leaves Version="dev" and
 //     we fall back to runtime/debug.ReadBuildInfo for the VCS commit and
 //     dirty flag. Go embeds these automatically when building from a git
