@@ -14,6 +14,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/forgeutah/forge-proxy/internal/sshca"
+	"github.com/forgeutah/forge-proxy/internal/user"
 )
 
 // dialTimeout is the per-upstream-dial budget. Tailscale hops typically
@@ -143,13 +144,33 @@ func (f *ChannelForwarder) Handle(ctx context.Context, ac *AuthenticatedConn) er
 	return nil
 }
 
+// upstreamPrincipal is the name a member is known by on the outbound leg:
+// the one principal of their certificate and the user they sign in as.
+//
+// It is their email, as it always was. A member who signed in with LinkKeys
+// alone may have none on file (their home domain verified no address), and
+// is then named by their LinkKeys account, UUID@domain: it has an address's
+// shape, belongs to exactly one member, and never changes. Empty when the
+// member has neither, which no way of signing in produces.
+//
+// An upstream sshd maps principals to accounts itself, so such a member
+// reaches one only where its operator has listed that name. An application
+// behind the bastion (forge-bbs) asks the proxy who the member is by the
+// key fingerprint in the certificate, and needs only that there is a name.
+func upstreamPrincipal(u *user.User) string {
+	if u.Email != "" {
+		return u.Email
+	}
+	return u.LinkKeysAccount
+}
+
 // dialUpstream opens the outbound SSH connection to ac's upstream as the
-// member's Slack identity, with a freshly minted certificate. Failures are
+// member, with a freshly minted certificate. Failures are
 // logged here; the caller only decides what to do about them.
 func (f *ChannelForwarder) dialUpstream(ctx context.Context, ac *AuthenticatedConn) (*ssh.Client, error) {
-	principal := ac.User.Email
+	principal := upstreamPrincipal(ac.User)
 	if principal == "" {
-		return nil, errors.New("sshproxy: empty user email — refusing to mint upstream cert without principal")
+		return nil, errors.New("sshproxy: member has neither an email nor a LinkKeys account — refusing to mint upstream cert without principal")
 	}
 
 	// The fingerprint of the key the member signed in with rides along as

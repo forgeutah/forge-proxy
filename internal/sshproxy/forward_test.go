@@ -39,6 +39,8 @@ type testUpstream struct {
 	caKey    ssh.Signer
 
 	mu             sync.Mutex
+	lastUser       string   // the user of the last sign-in
+	lastPrincipals []string // and its certificate's principals
 	sessionHandler func(t *testing.T, ch ssh.Channel, reqs <-chan *ssh.Request)
 	directHandler  func(t *testing.T, ch ssh.Channel, reqs <-chan *ssh.Request, extra []byte)
 	observedReqs   []string
@@ -97,8 +99,16 @@ func (u *testUpstream) handleConn(conn net.Conn) {
 	u.conns = append(u.conns, conn)
 	u.mu.Unlock()
 	cfg := &ssh.ServerConfig{
-		PublicKeyCallback: func(_ ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
-			// Accept any key — the tests use ed25519 cert signers.
+		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			// Accept any key — the tests use ed25519 cert signers. Note
+			// who the bastion says is signing in.
+			u.mu.Lock()
+			u.lastUser = meta.User()
+			u.lastPrincipals = nil
+			if cert, ok := key.(*ssh.Certificate); ok {
+				u.lastPrincipals = cert.ValidPrincipals
+			}
+			u.mu.Unlock()
 			return &ssh.Permissions{}, nil
 		},
 	}
@@ -1244,5 +1254,49 @@ func TestForward_FastCommandsGetTheirRequestReply(t *testing.T) {
 			t.Fatalf("round %d: Wait: %v", i, err)
 		}
 		_ = sess.Close()
+	}
+}
+
+// A member who signed in with LinkKeys alone may have no email on file. The
+// outbound leg names them by their LinkKeys account instead of refusing
+// them, which closed every such member's session the moment it opened.
+func TestForward_MemberWithoutEmailIsNamedByTheirLinkKeysAccount(t *testing.T) {
+	const account = "0198c3de-371b-7191-b62f-e080c07ba053@forgeutah.tech"
+	upstream := newTestUpstream(t)
+	addr, server := startForwarderBastion(t, upstream)
+	server.users.(*stubUserStore).users[5] = &user.User{ID: 5, Name: "cb", LinkKeysAccount: account, Roles: []string{"ai-dev"}}
+
+	client := dialBastion(t, addr)
+	defer client.Close()
+	sess, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+	if out, err := sess.Output("echo hello"); err != nil || strings.TrimSpace(string(out)) != "hello" {
+		t.Fatalf("session: %q, %v", out, err)
+	}
+
+	upstream.mu.Lock()
+	gotUser, gotPrincipals := upstream.lastUser, upstream.lastPrincipals
+	upstream.mu.Unlock()
+	if gotUser != account || len(gotPrincipals) != 1 || gotPrincipals[0] != account {
+		t.Errorf("upstream saw user %q with principals %v, want the LinkKeys account as both", gotUser, gotPrincipals)
+	}
+}
+
+func TestUpstreamPrincipal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		u    user.User
+		want string
+	}{
+		"slack member":             {user.User{Email: "alice@example.com"}, "alice@example.com"},
+		"linkkeys, verified email": {user.User{Email: "foo@example.org", LinkKeysAccount: "u@d.example"}, "foo@example.org"},
+		"linkkeys, no email":       {user.User{LinkKeysAccount: "u@d.example"}, "u@d.example"},
+		"neither":                  {user.User{Name: "nobody"}, ""},
+	} {
+		if got := upstreamPrincipal(&tc.u); got != tc.want {
+			t.Errorf("%s: principal = %q, want %q", name, got, tc.want)
+		}
 	}
 }
