@@ -44,6 +44,10 @@ type fakeRP struct {
 	signers   []string
 	verifyErr error
 
+	// decrypts counts decrypt-token calls: the first call of every
+	// verification, so also a count of verifications started.
+	decrypts int
+
 	// refresh answers refresh-human. Nil refuses.
 	refresh   func(api.HumanRefreshTicket) (api.Claim, error)
 	refreshes int
@@ -67,6 +71,7 @@ func (f *fakeRP) SignRequest(_ context.Context, req api.RpSignRequest) (api.RpSi
 }
 
 func (f *fakeRP) DecryptToken(_ context.Context, req api.RpDecryptRequest) (api.RpDecryptResponse, error) {
+	f.decrypts++
 	if _, ok := f.logins[req.EncryptedToken]; !ok {
 		return api.RpDecryptResponse{}, rpRefusal(api.RpErrorCodeBadRequest)
 	}
@@ -296,7 +301,7 @@ func (f *fixture) confirm(m member, tr trip, origin string) *httptest.ResponseRe
 func (f *fixture) pass(m member, id string) {
 	f.t.Helper()
 	tr := f.start(m, "?account="+url.QueryEscape("foo@"+testHome))
-	if rec := f.callback(tr, f.signIn(tr, id, nil)); rec.Code != http.StatusSeeOther {
+	if rec := f.callback(tr, f.signIn(tr, id, nil)); rec.Code != http.StatusOK {
 		f.t.Fatalf("callback: status = %d, body = %q", rec.Code, rec.Body.String())
 	}
 	rec := f.finish(m, tr)
@@ -347,11 +352,15 @@ func TestFirstCheck_LinksAndMakesTheSessionHuman(t *testing.T) {
 		t.Errorf("pending cookie = %+v", c)
 	}
 
+	// The callback answers at once with a page that moves on to the
+	// finish. It checks nothing and grants nothing.
 	rec := f.callback(tr, f.signIn(tr, lkFoo, nil))
-	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/auth/linkkeys/finish" {
-		t.Fatalf("callback: status = %d, location = %q", rec.Code, rec.Header().Get("Location"))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `location.replace("/auth/linkkeys/finish")`) {
+		t.Fatalf("callback: status = %d, body = %q", rec.Code, rec.Body.String())
 	}
-	// The callback alone grants nothing.
+	if f.rp.decrypts != 0 {
+		t.Errorf("the callback called the RP server")
+	}
 	f.wantCheck(alice, ErrCheckNeeded, "after the callback, before the finish")
 
 	// First time: the member is asked before anything is linked.
@@ -490,12 +499,13 @@ func TestCallback_Refusals(t *testing.T) {
 			tr := f.start(alice, "?account=foo@"+testHome)
 			token := f.signIn(tr, lkFoo, func(l *login) { tc.edit(f, l) })
 
-			rec := f.callback(tr, token)
-			if rec.Code != tc.wantStatus {
-				t.Errorf("callback status = %d, want %d", rec.Code, tc.wantStatus)
+			f.callback(tr, token)
+			if rec := f.finish(alice, tr); rec.Code != tc.wantStatus {
+				t.Errorf("finish status = %d, want %d", rec.Code, tc.wantStatus)
 			}
+			// A round-trip that failed is over: there is no second try at it.
 			if rec := f.finish(alice, tr); rec.Code != http.StatusBadRequest {
-				t.Errorf("finish after a refused callback: status = %d, want 400", rec.Code)
+				t.Errorf("finish again after a refusal: status = %d, want 400", rec.Code)
 			}
 			if rec := f.confirm(alice, tr, testOrigin); rec.Code != http.StatusBadRequest {
 				t.Errorf("confirm after a refused callback: status = %d, want 400", rec.Code)
@@ -522,13 +532,16 @@ func TestCallback_WithoutItsPendingState(t *testing.T) {
 		t.Errorf("unknown handle: status = %d", rec.Code)
 	}
 	// Those did not use up the real one.
-	if rec := f.callback(tr, token); rec.Code != http.StatusSeeOther {
+	if rec := f.callback(tr, token); rec.Code != http.StatusOK {
 		t.Fatalf("the real callback: status = %d", rec.Code)
 	}
-	// A handle is taken once: the same POST again gets nothing, and does
-	// not disturb the check already verified.
-	if rec := f.callback(tr, token); rec.Code != http.StatusBadRequest {
-		t.Errorf("replayed callback: status = %d, want 400", rec.Code)
+	// A token is received once: a second POST gets nothing, whatever it
+	// brings, and does not replace the first.
+	other := f.signIn(trip{nonce: tr.nonce + "x"}, lkOther, nil)
+	for _, again := range []string{token, other} {
+		if rec := f.callback(tr, again); rec.Code != http.StatusBadRequest {
+			t.Errorf("second callback: status = %d, want 400", rec.Code)
+		}
 	}
 	if rec := f.finish(alice, tr); rec.Code != http.StatusOK {
 		t.Errorf("finish after a replay attempt: status = %d", rec.Code)
@@ -567,6 +580,14 @@ func TestFinish_OnlyForTheSessionThatStarted(t *testing.T) {
 	}
 	if _, err := f.store.IdentityOf(context.Background(), bob.user.ID); !errors.Is(err, ErrNotLinked) {
 		t.Errorf("bob got alice's check: %v", err)
+	}
+	// None of those spent a call to the RP server, and none used up the
+	// check: its own session can still finish it.
+	if f.rp.decrypts != 0 {
+		t.Errorf("RP calls made for callers with no right to the check: %d", f.rp.decrypts)
+	}
+	if rec := f.finish(alice, tr); rec.Code != http.StatusOK {
+		t.Fatalf("the starting session, afterwards: status = %d, want the confirmation", rec.Code)
 	}
 	// Signing out ends the check with the session.
 	if err := f.sessions.Delete(context.Background(), alice.session); err != nil {
@@ -717,7 +738,7 @@ func TestLogin_NewPerson_BecomesAMember(t *testing.T) {
 	token := f.signIn(tr, lkFoo, func(l *login) {
 		l.info.Claims = append(l.info.Claims, emailClaims(lkFoo, "Foo@Example.org")...)
 	})
-	if rec := f.callback(tr, token); rec.Code != http.StatusSeeOther {
+	if rec := f.callback(tr, token); rec.Code != http.StatusOK {
 		t.Fatalf("callback: status = %d, body = %q", rec.Code, rec.Body.String())
 	}
 	// The finish needs no session: making one is its job.
@@ -770,10 +791,12 @@ func TestLogin_NotVouchedFor_NoSession(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
 			tr := f.startLogin("foo@"+testHome, "")
-			if rec := f.callback(tr, f.signIn(tr, lkFoo, func(l *login) { edit(f, l) })); rec.Code != http.StatusForbidden {
-				t.Errorf("callback status = %d, want 403", rec.Code)
+			f.callback(tr, f.signIn(tr, lkFoo, func(l *login) { edit(f, l) }))
+			rec := f.finish(member{}, tr)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("finish status = %d, want 403", rec.Code)
 			}
-			if rec := f.finish(member{}, tr); cookie(rec, session.CookieName) != nil {
+			if cookie(rec, session.CookieName) != nil {
 				t.Error("a session was made")
 			}
 			var n int
@@ -1153,6 +1176,80 @@ func TestGate_TicketOfAnotherApplication_NeedsANewCheck(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+
+// The two pages a member passes through move on by themselves, may do
+// nothing else, and are not the bare form the SDK renders.
+func TestTransitPages(t *testing.T) {
+	f := newFixture(t)
+	alice := f.member("U_ALICE")
+	f.dns["_linkkeys_apis."+testHome] = []string{"v=lk1 https=login.catalystlinkkeys.com"}
+
+	out := f.do(httptest.NewRequest(http.MethodGet, StartPath+"?account=foo@"+testHome, nil), alice.cookie)
+	body, csp := out.Body.String(), out.Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		`action="https://login.catalystlinkkeys.com/auth/authorize"`,
+		`name="signed_request" value="signed:`,
+		`name="username" value="foo"`,
+		`document.getElementById("go").submit()`,
+		"Taking you to login.catalystlinkkeys.com",
+		`<button type="submit">`, // for a browser that does not submit by itself
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("outbound page lacks %q", want)
+		}
+	}
+	// It may post to the home domain and nowhere else, and run its one
+	// script and no other.
+	if !strings.Contains(csp, "form-action https://login.catalystlinkkeys.com") || !strings.Contains(csp, "script-src 'nonce-") ||
+		strings.Contains(csp, "unsafe-inline'; script") || !strings.Contains(csp, "default-src 'none'") {
+		t.Errorf("outbound CSP = %q", csp)
+	}
+	if out.Header().Get("Cache-Control") != "no-store" {
+		t.Error("outbound page is cacheable")
+	}
+
+	tr := trip{pending: cookie(out, pendingCookieName), nonce: f.rp.signed[0].Nonce}
+	back := f.callback(tr, f.signIn(tr, lkFoo, nil))
+	body, csp = back.Body.String(), back.Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		`content="0;url=/auth/linkkeys/finish"`,
+		`href="/auth/linkkeys/finish"`,
+		"Signing you in",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("inbound page lacks %q", want)
+		}
+	}
+	if !strings.Contains(csp, "form-action 'none'") || !strings.Contains(csp, "script-src 'nonce-") {
+		t.Errorf("inbound CSP = %q", csp)
+	}
+	// The token is nowhere on the page the browser is handed.
+	if strings.Contains(body, "token-") {
+		t.Error("the inbound page carries the token")
+	}
+}
+
+// A reload of the finish while it is still checking, or after, does not
+// check twice.
+func TestFinish_VerifiesOnce(t *testing.T) {
+	f := newFixture(t)
+	alice := f.member("U_ALICE")
+	tr := f.start(alice, "?account=foo@"+testHome)
+	f.callback(tr, f.signIn(tr, lkFoo, nil))
+	for range 3 {
+		if rec := f.finish(alice, tr); rec.Code != http.StatusOK {
+			t.Fatalf("finish: status = %d, want the confirmation each time", rec.Code)
+		}
+	}
+	if f.rp.decrypts != 1 {
+		t.Errorf("verifications = %d, want 1", f.rp.decrypts)
+	}
+	// Once checked, the token is not kept.
+	var tokens int
+	if err := f.db.Reader.QueryRow(`SELECT COUNT(*) FROM linkkeys_pending WHERE token IS NOT NULL`).Scan(&tokens); err != nil || tokens != 0 {
+		t.Errorf("tokens still stored = %d, %v", tokens, err)
+	}
+}
 
 func TestHomeOrigin(t *testing.T) {
 	cases := map[string]struct {

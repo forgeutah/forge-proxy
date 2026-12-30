@@ -96,6 +96,7 @@ function AuthApp() {
     countdown: 0,
     startConnecting,
     linkkeys: !!(me && me.linkkeys_sign_in),
+    linkkeysDomain: me ? me.linkkeys_domain : '',
     returnTo,
     // The server sends a mistyped LinkKeys account back here.
     badAccount: new URLSearchParams(window.location.search).get('error') === 'linkkeys_account',

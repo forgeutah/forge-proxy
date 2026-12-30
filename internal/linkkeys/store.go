@@ -76,7 +76,7 @@ type decision struct {
 
 const (
 	stageStarted  = 0
-	stageTaken    = 1
+	stageReceived = 1
 	stageVerified = 2
 )
 
@@ -196,49 +196,61 @@ func (s *Store) start(ctx context.Context, p pending) error {
 	})
 }
 
-// take hands a started check to the one callback that gets to finish it.
-// A second call with the same handle gets errNoPending.
-func (s *Store) take(ctx context.Context, handle string) (*pending, error) {
-	p := pending{Handle: handle}
-	err := s.db.WithWriteTx(ctx, func(tx db.Tx) error {
+// receive records the token the home domain sent back for a started
+// round-trip. It happens once: a second call with the same handle gets
+// errNoPending, whatever token it brings, so the first one to arrive is the
+// one that is checked.
+func (s *Store) receive(ctx context.Context, handle, token string) error {
+	return s.db.WithWriteTx(ctx, func(tx db.Tx) error {
 		res, err := tx.ExecContext(ctx,
-			`UPDATE linkkeys_pending SET stage = ? WHERE handle = ? AND stage = ? AND expires_at >= ?`,
-			stageTaken, handle, stageStarted, s.now().Unix())
+			`UPDATE linkkeys_pending SET stage = ?, token = ? WHERE handle = ? AND stage = ? AND expires_at >= ?`,
+			stageReceived, token, handle, stageStarted, s.now().Unix())
 		if err != nil {
-			return fmt.Errorf("linkkeys: take pending: %w", err)
+			return fmt.Errorf("linkkeys: receive pending: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return errNoPending
 		}
-		var (
-			expires   int64
-			mode      int
-			sessionID sql.NullString
-		)
-		if err := tx.QueryRowContext(ctx,
-			`SELECT mode, session_id, nonce, home_domain, api_base, return_to, expires_at FROM linkkeys_pending WHERE handle = ?`,
-			handle).Scan(&mode, &sessionID, &p.Nonce, &p.HomeDomain, &p.APIBase, &p.ReturnTo, &expires); err != nil {
-			return fmt.Errorf("linkkeys: select pending: %w", err)
-		}
-		p.Login, p.SessionID = mode == 1, sessionID.String
-		p.ExpiresAt = time.Unix(expires, 0).UTC()
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return &p, nil
 }
 
-// verified stores what the callback established on a taken check.
+// received returns a round-trip whose token has arrived and has not been
+// checked yet, with the token.
+func (s *Store) received(ctx context.Context, handle string) (*pending, string, error) {
+	p := pending{Handle: handle}
+	var (
+		expires   int64
+		mode      int
+		sessionID sql.NullString
+		token     string
+	)
+	err := s.db.Reader.QueryRowContext(ctx,
+		`SELECT mode, session_id, nonce, home_domain, api_base, return_to, expires_at, token
+		 FROM linkkeys_pending WHERE handle = ? AND stage = ? AND expires_at >= ?`,
+		handle, stageReceived, s.now().Unix()).Scan(
+		&mode, &sessionID, &p.Nonce, &p.HomeDomain, &p.APIBase, &p.ReturnTo, &expires, &token)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", errNoPending
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("linkkeys: select pending: %w", err)
+	}
+	p.Login, p.SessionID = mode == 1, sessionID.String
+	p.ExpiresAt = time.Unix(expires, 0).UTC()
+	return &p, token, nil
+}
+
+// verified stores what checking a received token established, and drops the
+// token.
 func (s *Store) verified(ctx context.Context, handle string, r result) error {
 	return s.db.WithWriteTx(ctx, func(tx db.Tx) error {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE linkkeys_pending
-			 SET stage = ?, lk_user_id = ?, display_name = ?, email = ?, human_until = ?, ticket = ?, ticket_expires_at = ?
+			 SET stage = ?, token = NULL, lk_user_id = ?, display_name = ?, email = ?, human_until = ?, ticket = ?, ticket_expires_at = ?
 			 WHERE handle = ? AND stage = ?`,
 			stageVerified, r.LKUserID, r.DisplayName, r.Email, r.HumanUntil.Unix(), r.Ticket, r.TicketExpires.Unix(),
-			handle, stageTaken)
+			handle, stageReceived)
 		if err != nil {
 			return fmt.Errorf("linkkeys: update pending: %w", err)
 		}
