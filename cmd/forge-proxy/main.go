@@ -377,7 +377,7 @@ func run() error {
 	// RP server is reached only when a member uses such an upstream.
 	var humanGate proxy.HumanGate
 	if lk := cfg.LinkKeys; lk != nil {
-		rp, err := linkkeys.NewRP(lk)
+		rp, err := linkkeys.NewRP(lk, nil)
 		if err != nil {
 			return err
 		}
@@ -387,7 +387,8 @@ func run() error {
 		}).Mount(authMux, loginLimiter, callbackLimiter)
 		humanGate = linkkeys.NewGate(lk, rp, lkStore, nil)
 		authH.LinkKeysSignIn = lk.SignIn
-		slog.Info("linkkeys human check enabled", "rp", lk.RPAddr, "rp_domain", lk.RPDomain, "app", lk.AppID, "sign_in", lk.SignIn)
+		slog.Info("linkkeys human check enabled", "rp", lk.RPAddr, "rp_domain", lk.RPDomain, "app", lk.AppID, "sign_in", lk.SignIn,
+			"pins_from_dns", len(lk.RPFingerprints) == 0)
 	}
 
 	// The web handler owns "/" and must be registered after the more

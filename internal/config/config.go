@@ -124,8 +124,10 @@ type LinkKeys struct {
 	// proxy accepts.
 	RPDomain string
 	// RPFingerprints are the fingerprints of the RP domain's signing
-	// keys: the fp= values of its _linkkeys TXT record. The server must
-	// prove one of them on every connection.
+	// keys. The server must prove one of them on every connection. Empty
+	// means they are read from the fp= values of the domain's _linkkeys
+	// TXT record, as every LinkKeys peer reads them; set, they are fixed
+	// here and DNS is not consulted.
 	RPFingerprints []string
 	// RPAPIKey is the token of the proxy's application account on the RP
 	// server.
@@ -431,9 +433,6 @@ func loadLinkKeys() (*LinkKeys, []string) {
 			continue
 		}
 		lk.RPFingerprints = append(lk.RPFingerprints, fp)
-	}
-	if len(lk.RPFingerprints) == 0 {
-		errs = append(errs, "LINKKEYS_RP_FINGERPRINTS is required when LINKKEYS_RP_ADDR is set (the fp= values of the RP domain's _linkkeys TXT record)")
 	}
 
 	lk.RPAPIKey = strings.TrimSpace(os.Getenv("LINKKEYS_RP_API_KEY"))

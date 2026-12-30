@@ -58,6 +58,10 @@ func TestLinkKeys_Load(t *testing.T) {
 	if lk.SignIn {
 		t.Error("SignIn is on without LINKKEYS_SIGN_IN")
 	}
+	// Without pins in the environment they come from DNS at run time.
+	if cfg, err := setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_RP_FINGERPRINTS": ""})); err != nil || len(cfg.LinkKeys.RPFingerprints) != 0 {
+		t.Errorf("no LINKKEYS_RP_FINGERPRINTS: %v", err)
+	}
 	if cfg, err := setEnv(t, linkKeysEnv(t, map[string]string{"LINKKEYS_SIGN_IN": "1"})); err != nil || !cfg.LinkKeys.SignIn {
 		t.Errorf("LINKKEYS_SIGN_IN=1: %v", err)
 	}
@@ -76,7 +80,6 @@ func TestLinkKeys_Invalid(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		"no fingerprints":    {map[string]string{"LINKKEYS_RP_FINGERPRINTS": ""}, "LINKKEYS_RP_FINGERPRINTS is required"},
 		"short fingerprint":  {map[string]string{"LINKKEYS_RP_FINGERPRINTS": "abc123"}, "is not a fingerprint"},
 		"no api key":         {map[string]string{"LINKKEYS_RP_API_KEY": ""}, "LINKKEYS_RP_API_KEY is required"},
 		"no rp domain":       {map[string]string{"LINKKEYS_RP_DOMAIN": ""}, "LINKKEYS_RP_DOMAIN is required"},
