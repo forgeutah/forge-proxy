@@ -167,6 +167,12 @@ func TestStartAsksASignedInMember(t *testing.T) {
 	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") {
 		t.Errorf("the page's policy does not let its form post: %s", csp)
 	}
+	// Under "no-referrer" a browser sends "Origin: null" with this form's
+	// POST, and the Origin check on the other end refuses it: the button
+	// would answer "forbidden" to every member who pressed it.
+	if rp := w.Header().Get("Referrer-Policy"); rp != "same-origin" {
+		t.Errorf("Referrer-Policy = %q on a page whose button is checked by Origin, want same-origin", rp)
+	}
 	if len(f.sessions.created) != 0 {
 		t.Error("looking at the page made a session")
 	}

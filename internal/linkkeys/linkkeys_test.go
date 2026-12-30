@@ -369,6 +369,11 @@ func TestFirstCheck_LinksAndMakesTheSessionHuman(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(body, lkFoo+"@"+testHome) || !strings.Contains(body, "U_ALICE") {
 		t.Fatalf("finish: status = %d, want the confirmation naming both accounts; body = %q", rec.Code, body)
 	}
+	// Under "no-referrer" a browser sends "Origin: null" with the
+	// confirmation's POST, and its Origin check would refuse the member.
+	if rp := rec.Header().Get("Referrer-Policy"); rp != "same-origin" {
+		t.Errorf("Referrer-Policy = %q on the confirmation page, want same-origin", rp)
+	}
 	if _, err := f.store.IdentityOf(context.Background(), alice.user.ID); !errors.Is(err, ErrNotLinked) {
 		t.Fatalf("linked before confirmation: %v", err)
 	}

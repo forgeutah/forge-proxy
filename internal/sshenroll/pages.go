@@ -76,7 +76,12 @@ const BaseCSP = pageCSP
 
 // writePage sends p with the headers every enrollment page carries.
 //
-// Referrer-Policy is no-referrer because the URL holds the one-time token.
+// Referrer-Policy is same-origin because the URL holds the one-time token:
+// it is told to this host and to nobody else. It is not no-referrer, which
+// would be tighter, because under no-referrer a browser sends "Origin: null"
+// with a form's POST, even to the page's own host, and the Origin check on
+// that POST is what makes a button the member's own. A page with a button
+// on it then answers every press with "forbidden".
 func writePage(w http.ResponseWriter, status int, p page) {
 	writePageCSP(w, status, p, "")
 }
@@ -89,7 +94,7 @@ func writePageCSP(w http.ResponseWriter, status int, p page, csp string) {
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Content-Security-Policy", csp)
 	h.Set("X-Frame-Options", "DENY")
-	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Referrer-Policy", "same-origin")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(p.render()))
 }

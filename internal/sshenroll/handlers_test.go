@@ -144,6 +144,12 @@ func TestHandleStart_SignedIn_AsksTheMemberToConfirm(t *testing.T) {
 	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") {
 		t.Errorf("CSP = %q, want the form allowed to this host only", csp)
 	}
+	// Under "no-referrer" a browser sends "Origin: null" with this form's
+	// POST, and the Origin check on the other end refuses it: the button
+	// would answer "forbidden" to every member who pressed it.
+	if rp := w.Header().Get("Referrer-Policy"); rp != "same-origin" {
+		t.Errorf("Referrer-Policy = %q on a page whose button is checked by Origin, want same-origin", rp)
+	}
 	// Looking is not registering: the token is still good.
 	if _, err := h.Tokens.Peek(token); err != nil {
 		t.Errorf("the page used up the token: %v", err)
