@@ -103,18 +103,21 @@ function WhySlack() {
 // drives the round-trip, as it does for Slack.
 // account is the one this browser last signed in with, which the box starts
 // out holding.
-function LinkKeysSignIn({ enabled, returnTo, badAccount, account }) {
+function LinkKeysSignIn({ enabled, domain, returnTo, badAccount, account }) {
   if (!enabled) return null;
+  // The account is name@<LinkKeys domain>, which is not always the host its
+  // pages are on. Show the real one as the example.
+  const example = 'name@' + (domain || 'your-linkkeys-domain');
   return (
     <form method="POST" action="/auth/linkkeys/login" className="lk-form">
       <div className="lk-or"><span>or</span></div>
       {returnTo && <input type="hidden" name="return_to" value={returnTo} />}
       <input name="account" className="lk-input" aria-label="Your LinkKeys account"
-             placeholder="name@your-linkkeys-domain" required defaultValue={account || ''}
+             placeholder={example} required defaultValue={account || ''}
              autoCapitalize="none" autoCorrect="off" spellCheck={false} />
       {badAccount && (
         <p className="lk-hint lk-err" role="alert">
-          That doesn't look like a LinkKeys account. Enter it as name@domain.
+          That doesn't look like a LinkKeys account. Enter it as {example}.
         </p>
       )}
       <button type="submit" className="btn-ghost">Continue with LinkKeys</button>
@@ -257,7 +260,7 @@ function useAuthFlow(initialState, hostApp) {
 
 // ── State content (the inner body) — reusable across all 3 variants ─────────
 function StateContent({ flow, app, host, withAscii, layout }) {
-  const { state, stepIdx, countdown, startConnecting, linkkeys, returnTo, badAccount, account } = flow;
+  const { state, stepIdx, countdown, startConnecting, linkkeys, linkkeysDomain, returnTo, badAccount, account } = flow;
   const appInfo = APPS[host] || APPS['deuce.forgeutah.tech'];
 
   // LOGGED-OUT
@@ -266,7 +269,7 @@ function StateContent({ flow, app, host, withAscii, layout }) {
       <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         {host && <DestRow host={host} />}
         <SlackButton onClick={startConnecting} />
-        <LinkKeysSignIn enabled={linkkeys} returnTo={returnTo} badAccount={badAccount} account={account} />
+        <LinkKeysSignIn enabled={linkkeys} domain={linkkeysDomain} returnTo={returnTo} badAccount={badAccount} account={account} />
         <WhySlack />
         <JoinLink />
       </div>

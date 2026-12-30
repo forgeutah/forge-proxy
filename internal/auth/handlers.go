@@ -43,6 +43,9 @@ type Handler struct {
 	// in with, for the sign-in page to put back in its box. Nil when
 	// LinkKeys sign-in is off. Set before serving.
 	LinkKeysAccount func(*http.Request) string
+	// LinkKeysDomain is the LinkKeys domain most members' accounts are
+	// at, which the page shows as the example of what to type.
+	LinkKeysDomain string
 }
 
 // NewHandler is the convenience constructor. Keeping the dependencies on
@@ -100,6 +103,9 @@ type meResponse struct {
 	// LinkKeysAccount is the account this browser last signed in with,
 	// for the form's box to start with. Empty when there is none.
 	LinkKeysAccount string `json:"linkkeys_account,omitempty"`
+	// LinkKeysDomain, with LinkKeysSignIn, is the domain to show as the
+	// example account: name@<domain>.
+	LinkKeysDomain string `json:"linkkeys_domain,omitempty"`
 	// Build is always populated (even for signed-out callers) so the
 	// React app can display the running binary's version in the footer
 	// without a separate fetch. See internal/buildinfo for provenance.
@@ -131,8 +137,11 @@ func (h *Handler) HandleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 
 	resp := meResponse{SignedIn: false, Build: buildinfo.Get(), LinkKeysSignIn: h.LinkKeysSignIn}
-	if h.LinkKeysSignIn && h.LinkKeysAccount != nil {
-		resp.LinkKeysAccount = h.LinkKeysAccount(r)
+	if h.LinkKeysSignIn {
+		resp.LinkKeysDomain = h.LinkKeysDomain
+		if h.LinkKeysAccount != nil {
+			resp.LinkKeysAccount = h.LinkKeysAccount(r)
+		}
 	}
 
 	id, ok := session.Read(r)
