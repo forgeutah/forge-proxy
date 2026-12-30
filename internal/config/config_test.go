@@ -41,6 +41,8 @@ func setEnv(t *testing.T, env map[string]string) (*Config, error) {
 		"SSH_UPSTREAMS", "SSH_HOST_KEY_PATH", "SSH_CA_KEY_PATH",
 		"SSH_KNOWN_HOSTS_PATH", "SSH_LISTEN_ADDR", "SSH_SERVICE_TOKENS",
 		"CLIENT_IP_HEADER", "SSH_PROXY_PROTOCOL",
+		"LINKKEYS_RP_ADDR", "LINKKEYS_RP_FINGERPRINTS", "LINKKEYS_RP_API_KEY",
+		"LINKKEYS_RP_DOMAIN", "LINKKEYS_APP_ACCOUNT_ID", "LINKKEYS_APP_ID",
 	}
 	for _, k := range all {
 		if v, ok := env[k]; ok {
@@ -153,7 +155,8 @@ func TestLoad_UpstreamsParsing(t *testing.T) {
 		{"empty role list", "deuce.forgeutah.tech=http://deuce:8080|", "empty role list"},
 		{"blank role name", "deuce.forgeutah.tech=http://deuce:8080|ai-dev,,admin", "empty role name"},
 		{"role with space", "deuce.forgeutah.tech=http://deuce:8080|ai dev", "invalid role name"},
-		{"role with pipe", "deuce.forgeutah.tech=http://deuce:8080|ai|dev", "invalid role name"},
+		// A second pipe starts the options segment, so this is an option.
+		{"role with pipe", "deuce.forgeutah.tech=http://deuce:8080|ai|dev", "unknown option"},
 
 		// Covers AE5. The migration guard. Each of these parses
 		// "successfully" as a URL if allowed through — that is precisely why

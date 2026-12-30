@@ -29,6 +29,7 @@ import (
 	"github.com/forgeutah/forge-proxy/internal/config"
 	"github.com/forgeutah/forge-proxy/internal/db"
 	"github.com/forgeutah/forge-proxy/internal/httplog"
+	"github.com/forgeutah/forge-proxy/internal/linkkeys"
 	"github.com/forgeutah/forge-proxy/internal/proxy"
 	"github.com/forgeutah/forge-proxy/internal/session"
 	"github.com/forgeutah/forge-proxy/internal/sshca"
@@ -371,6 +372,23 @@ func run() error {
 		slog.Info("app sign-in enabled", "apps", len(cfg.AppSignInClients))
 	}
 
+	// LinkKeys human check (optional): upstreams with the "human" option
+	// also need a current human decision from the LinkKeys RP domain. The
+	// RP server is reached only when a member uses such an upstream.
+	var humanGate proxy.HumanGate
+	if lk := cfg.LinkKeys; lk != nil {
+		rp, err := linkkeys.NewRP(lk)
+		if err != nil {
+			return err
+		}
+		lkStore := linkkeys.NewStore(database, nil)
+		linkkeys.New(linkkeys.Options{
+			Cfg: cfg, RP: rp, Store: lkStore, Users: users, Sessions: sessions,
+		}).Mount(authMux, loginLimiter, callbackLimiter)
+		humanGate = linkkeys.NewGate(lk, rp, lkStore, nil)
+		slog.Info("linkkeys human check enabled", "rp", lk.RPAddr, "rp_domain", lk.RPDomain, "app", lk.AppID)
+	}
+
 	// The web handler owns "/" and must be registered after the more
 	// specific routes above.
 	webH := web.NewHandler()
@@ -382,6 +400,7 @@ func run() error {
 	// nine trusted X-Forge-* contract headers before forwarding to the
 	// configured upstream.
 	proxyH := proxy.New(cfg, sessions, users)
+	proxyH.Human = humanGate
 
 	// Host-routing dispatcher: net/http.ServeMux's host patterns require
 	// each host be known literally, but the upstream hosts are runtime

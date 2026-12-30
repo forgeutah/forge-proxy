@@ -378,7 +378,7 @@ curl https://auth.forgeutah.tech/readyz
 | `SLACK_CLIENT_SECRET` | yes | From the Slack app. |
 | `SLACK_TEAM_ID` | yes | The `T`-prefixed workspace ID (e.g. `T0R7GR`). |
 | `DB_PATH` | yes | Path to the SQLite file (e.g. `/data/forge.db`). Parent directory must exist and be writable by the running user. |
-| `UPSTREAMS` | yes | Semicolon-separated `host=url` pairs, each with an optional `\|role1,role2` allowlist. Example: `deuce.forgeutah.tech=http://deuce:8080\|ai-dev,admin;platform.forgeutah.tech=http://platform:8080`. An entry with a role list is reachable only by users holding at least one of those roles; an entry without one is reachable by any signed-in member. See [restricting an app by role](#restricting-an-app-by-role). |
+| `UPSTREAMS` | yes | Semicolon-separated `host=url` pairs, each with an optional `\|role1,role2` allowlist. Example: `deuce.forgeutah.tech=http://deuce:8080\|ai-dev,admin;platform.forgeutah.tech=http://platform:8080`. An entry with a role list is reachable only by users holding at least one of those roles; an entry without one is reachable by any signed-in member. A third segment, `\|human`, adds the [LinkKeys human check](#linkkeys-human-check). See [restricting an app by role](#restricting-an-app-by-role). |
 | `PROXY_SECRET` | yes | At least 32 characters of random. Generate with `openssl rand -hex 32`. Same value must be configured on every upstream app. |
 | `SESSION_LIFETIME` | optional | Absolute cap on session age. Defaults to `720h` (30 days). |
 | `SESSION_IDLE_TIMEOUT` | optional | Sliding idle timeout. Defaults to `336h` (14 days). Must be ≤ `SESSION_LIFETIME`. |
@@ -393,6 +393,7 @@ curl https://auth.forgeutah.tech/readyz
 | `CLIENT_IP_HEADER` | optional | Name of a request header in which a trusted proxy in front of this one reports the client's address (`Fly-Client-IP` on Fly.io). When set, that address is used for the per-address sign-in rate limits, the session record, the access log and the `X-Forwarded-For` sent upstream. Leave unset when nothing sits in front: anything that can connect directly could otherwise claim any address. |
 | `SSH_SERVICE_TOKENS` | optional | Enables the [SSH service API](#ssh-service-api-apps-that-run-their-own-ssh-server). `;`-separated `name=token` entries, one per app. Each token must be at least 32 characters and unique. Independent of `SSH_UPSTREAMS`. |
 | `APP_SIGNIN_CLIENTS` | optional | Apps that may sign a member in through their browser and take a session back: `name=uri;name=uri`. See [App sign-in](#app-sign-in-apps-that-are-not-a-browser). Unset, the `/auth/app` routes are not served. |
+| `LINKKEYS_RP_ADDR`, `LINKKEYS_RP_DOMAIN`, `LINKKEYS_RP_FINGERPRINTS`, `LINKKEYS_RP_API_KEY`, `LINKKEYS_APP_ACCOUNT_ID`, `LINKKEYS_APP_ID` | optional, all six together | Enable the [LinkKeys human check](#linkkeys-human-check). `LINKKEYS_RP_ADDR` switches it on and makes the rest required. An `UPSTREAMS` entry with `\|human` is a startup failure without them. |
 | `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | optional (Litestream backup only) | The write-only R2 credential. Consumed by the Litestream sidecar's `litestream.yml`, not by the proxy binary. Omit entirely if you're not running Litestream. See [off-host backup](#off-host-backup-optional-litestream--cloudflare-r2). |
 
 ---
@@ -885,6 +886,125 @@ down to one proxy and one kind of session. What it rests on:
 - The app gets a session of its own, an ordinary one: [force-logout](#force-logout)
   ends it with the member's others, and signing out of the app or the
   browser leaves the other signed in.
+
+## LinkKeys human check
+
+A second gate, for the apps that ask for it. Slack still signs members in
+and roles still decide who reaches an app. An app with the `human` option
+also needs the member to be vouched for as a human, by a person Forge
+trusts, in [LinkKeys](https://github.com/catalystcommunity/linkkeys).
+
+The proxy does not decide who is human. Forge's LinkKeys domain does, from
+its endorsement graph: its admins name seed accounts, people vouch for
+people, and a path from a seed makes a human. The proxy is an application
+of that domain. It gets a signed `is_human` claim good for at most five
+minutes and a ticket that renews it for a day, and it enforces what they
+say. It never sees the graph.
+
+### Setup
+
+1. **The LinkKeys server.** Forge's combined IDP and RP on `forgeutah.tech`
+   (`https://linkkeys.forgeutah.tech`, RP address
+   `linkkeys.forgeutah.tech:4987`) must run LinkKeys 0.18.7 or later, with
+   `ENABLE_HUMAN_ENDORSEMENTS` and `ENABLE_TRUST_ADMIN` on. Seeds and the
+   trust policy are set there, under **Human trust**; see LinkKeys'
+   `docs/social-trust.md`.
+2. **An application for the proxy.** In **Admin > Applications** on that
+   server, create an application for Forge Proxy alone and give it API
+   access. Note its token, its permanent account ID and its application ID.
+   Anything else holding the token can pass for the proxy, so do not share
+   the application with another app.
+3. **The pins.** Read the `fp=` values of the domain's TXT record and
+   confirm them with the server's operator:
+
+   ```sh
+   dig +short TXT _linkkeys.forgeutah.tech
+   ```
+
+   The server must prove one of these keys on every connection before the
+   proxy sends it anything, the token included. When the domain rotates
+   its keys, update the pins; until then every check answers 503.
+4. **The environment.**
+
+   ```text
+   LINKKEYS_RP_ADDR=linkkeys.forgeutah.tech:4987
+   LINKKEYS_RP_DOMAIN=forgeutah.tech
+   LINKKEYS_RP_FINGERPRINTS=<fp1>,<fp2>,<fp3>
+   LINKKEYS_RP_API_KEY=<the application's token>
+   LINKKEYS_APP_ACCOUNT_ID=<the application's account ID>
+   LINKKEYS_APP_ID=<the application's ID>
+   ```
+
+   The proxy needs outbound TCP to `LINKKEYS_RP_ADDR`. Nothing new is
+   exposed inbound: the check's pages are on the auth host.
+5. **The apps.** Add `human` as a third segment of an `UPSTREAMS` entry.
+   Use `*` for the role list when the app has no role restriction:
+
+   ```text
+   UPSTREAMS=deuce.forgeutah.tech=http://deuce:8080|ai-dev|human;wiki.forgeutah.tech=http://wiki:8080|*|human
+   ```
+
+   Try it on a staging host first. A member who lacks the role is refused
+   as before, and is never sent through the check.
+
+### What a member sees
+
+The first request to a `human` app in a session goes to the auth host,
+which sends the member to their LinkKeys home domain to sign in. A member
+whose account is elsewhere (say `catalystlinkkeys.com`) is asked for it
+once, as `name@domain`; their home domain sends Forge the path of
+endorsements, with their permission.
+
+The first time, the member is then shown the LinkKeys account they signed
+in to and asked to link it to their Forge account. That link is permanent.
+From then on no other LinkKeys account counts for that member, and that
+account counts for no other member. Nothing is matched by email or name.
+
+After that the app opens. The check repeats once a day per session.
+
+A member nobody trusted has vouched for gets a page saying so. They need a
+Forge member who knows them to vouch for them in LinkKeys (**Vouch**, with
+**Let other sites see** when the two are on different domains).
+
+### What is enforced
+
+| When | Answer |
+|---|---|
+| The session holds a decision that has not run out | The request goes upstream. |
+| The decision ran out and the ticket has not | The proxy asks the RP server to renew it, then decides. A decision is used for five minutes at most, whatever expiry it carries. |
+| The RP domain no longer vouches for the member | 403. Nothing goes upstream. If the domain's admins lift the exclusion, the next request passes without another sign-in. |
+| The RP server cannot be reached or fails | 503. A decision that ran out is never used in place of an answer. |
+| No decision, or the ticket ran out (24 hours) | A page load is sent through the check. Any other request gets 403, since a script's request cannot be walked through a sign-in. |
+
+A decision is accepted only when the RP domain itself signed it. A member's
+home domain calling them human is not enough. The decision and ticket live
+with the session and are deleted with it: sign-out, expiry and
+[force-logout](#force-logout) all end them. The ticket never reaches a
+browser, a log or an upstream app, and upstream apps receive no new
+headers.
+
+A change in the graph reaches the proxy at the next renewal, so within
+five minutes. The RP domain checks its own graph; a change on another
+domain does not travel on its own, so cut a path with an exclusion on
+Forge's domain.
+
+The check covers HTTP requests only. It cannot end a connection that is
+already open (a WebSocket, a long download), and it does not apply to the
+[SSH proxy](#ssh-proxy) or to [app sign-in](#app-sign-in-apps-that-are-not-a-browser).
+
+### Changing a member's linked account
+
+A member cannot unlink their own account: one who could might borrow an
+account somebody else was vouched for. An operator can:
+
+```sh
+forge-proxy admin linkkeys-show alice@example.com
+forge-proxy admin linkkeys-unlink alice@example.com
+```
+
+Unlinking also ends the decision of each of the member's sessions. Their
+next request to a `human` app goes through the check and can link another
+account.
 
 ## Slack guest audit
 

@@ -5,7 +5,7 @@
 # tailscaled for it and the upstream apps are only reachable on the tailnet.
 # That needs a shell and root, so the base is Alpine, not distroless.
 
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 ARG TARGETOS
 ARG TARGETARCH
 # .git is not in the build context, so the version comes in as a build arg:

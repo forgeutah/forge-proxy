@@ -8,7 +8,7 @@
 #
 # Alpine is small enough to pull quickly and ships current Go toolchains. Pin
 # to 1.25 to match go.mod; bump both in lockstep.
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src

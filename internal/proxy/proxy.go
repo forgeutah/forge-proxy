@@ -14,6 +14,7 @@ import (
 
 	"github.com/forgeutah/forge-proxy/internal/config"
 	"github.com/forgeutah/forge-proxy/internal/httplog"
+	"github.com/forgeutah/forge-proxy/internal/linkkeys"
 	"github.com/forgeutah/forge-proxy/internal/session"
 	"github.com/forgeutah/forge-proxy/internal/user"
 )
@@ -60,7 +61,19 @@ type UserStore interface {
 // implies the upstream exists but failed, which is the wrong shape for "no
 // such app"), rather than bouncing the user through auth to land on the
 // same page.
+// HumanGate answers whether a session's member is a human right now, for
+// upstreams with the "human" option. *linkkeys.Gate is the real one.
+type HumanGate interface {
+	Check(ctx context.Context, sessionID string, userID int64) error
+}
+
 type Proxy struct {
+	// Human is consulted for upstreams with the "human" option. Config
+	// loading guarantees it is set when any upstream has one; were it
+	// missing all the same, such an upstream is refused, not opened. Set
+	// before serving.
+	Human HumanGate
+
 	cfg          *config.Config
 	hosts        HostMap
 	sessions     SessionStore
@@ -207,6 +220,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The human check comes after the role check, so that it never tells
+	// a member without the role anything, and before the session is
+	// touched or the upstream reached.
+	if entry.RequireHuman && !p.human(w, r, sessionID, u) {
+		return
+	}
+
 	// Step 5: Touch the session (60s-throttled). Failure is non-fatal —
 	// log and continue per U4's documented contract.
 	if err := p.sessions.Touch(r.Context(), sessionID); err != nil {
@@ -228,6 +248,85 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // rewrite is the per-request ReverseProxy hook. It reads the upstream URL
 // and the authenticated user from the request context, sets the outbound
 // target, and runs the strip+inject pipeline from headers.go.
+// human runs the LinkKeys human check for a "human" upstream. It returns
+// true when the request may go on; otherwise it has written the response,
+// and nothing is sent upstream.
+//
+//   - No decision and no ticket to renew one with: a page navigation is sent
+//     through the check on the auth host, anything else gets 403.
+//   - The RP domain does not vouch for the member now: 403.
+//   - The RP server cannot be asked, or anything else fails: 503. A decision
+//     that has run out is never used in place of an answer.
+func (p *Proxy) human(w http.ResponseWriter, r *http.Request, sessionID string, u *user.User) bool {
+	logger := httplog.FromContext(r.Context())
+	if p.Human == nil {
+		logger.Error("proxy: human upstream without a human gate", "host", r.Host)
+		p.writeHumanDenied(w, http.StatusServiceUnavailable, "The human check is not available right now. Try again in a minute.", "")
+		return false
+	}
+	err := p.Human.Check(r.Context(), sessionID, u.ID)
+	if err == nil {
+		return true
+	}
+	startURL := "https://" + p.cfg.AuthHost + linkkeys.StartPath + "?return_to=" +
+		url.QueryEscape("https://"+r.Host+r.URL.RequestURI())
+	switch {
+	case errors.Is(err, linkkeys.ErrCheckNeeded):
+		logger.Info("proxy: human check needed", "host", r.Host, "user_id", u.ID)
+		// Only a page load can be walked through another site's sign-in.
+		// A script's request or a form post gets the plain refusal.
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && navigation(r) {
+			http.Redirect(w, r, startURL, http.StatusFound)
+			return false
+		}
+		p.writeHumanDenied(w, http.StatusForbidden, "This app needs the Forge human check, and this session has not passed it yet.", startURL)
+	case errors.Is(err, linkkeys.ErrNotHuman):
+		logger.Warn("proxy: human check refused", "host", r.Host, "user_id", u.ID)
+		p.writeHumanDenied(w, http.StatusForbidden, "This app is open to people a Forge member has vouched for, and nobody Forge trusts vouches for your LinkKeys account right now.", startURL)
+	default:
+		logger.Error("proxy: human check failed", "host", r.Host, "user_id", u.ID, "error", err.Error())
+		p.writeHumanDenied(w, http.StatusServiceUnavailable, "The human check is not available right now. Try again in a minute.", "")
+	}
+	return false
+}
+
+// navigation reports whether a request is a browser loading a page, as far
+// as it says. Browsers that send Sec-Fetch-Mode are taken at their word;
+// for the rest, asking for HTML is the sign.
+func navigation(r *http.Request) bool {
+	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" {
+		return mode == "navigate"
+	}
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
+}
+
+func (p *Proxy) writeHumanDenied(w http.ResponseWriter, status int, message, startURL string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	link := ""
+	if startURL != "" {
+		link = `<p><a href="` + html.EscapeString(startURL) + `">Go through the human check</a></p>`
+	}
+	fmt.Fprintf(w, `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Human check</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem; color: #1a1a1a; }
+</style>
+</head>
+<body>
+<h1>Human check</h1>
+<p>%s</p>
+%s
+</body>
+</html>
+`, html.EscapeString(message), link)
+}
+
 func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {
 	upstream, _ := pr.In.Context().Value(upstreamKey{}).(*url.URL)
 	u, _ := pr.In.Context().Value(userKey{}).(*user.User)

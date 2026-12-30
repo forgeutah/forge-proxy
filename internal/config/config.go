@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,7 +32,7 @@ type Config struct {
 	// UpstreamMap maps inbound Host header to its upstream target and the
 	// roles a signed-in user must hold to reach it.
 	//
-	// Built from env var UPSTREAMS=host=url|role1,role2;host=url — see
+	// Built from env var UPSTREAMS=host=url|role1,role2|human;host=url — see
 	// parseUpstreams for the grammar. An entry with no role list is
 	// reachable by any authenticated workspace member.
 	UpstreamMap map[string]Upstream
@@ -103,7 +104,37 @@ type Config struct {
 	// log line would carry the forwarder's address.
 	SSHProxyProtocol bool
 
+	// LinkKeys is the optional LinkKeys sign-in configuration. Nil when
+	// LINKKEYS_RP_ADDR is unset: no /auth/linkkeys routes are served.
+	LinkKeys *LinkKeys
+
 	LogLevel string
+}
+
+// LinkKeys configures the human check: a second gate, after Slack sign-in
+// and roles, on the upstreams that ask for it. The proxy is an application
+// of a LinkKeys server in relying-party mode. That server decides who is
+// human, from the endorsement graph its operators seeded; the proxy asks it
+// over TCP CSIL-RPC and enforces the answer.
+type LinkKeys struct {
+	// RPAddr is the RP server's CSIL-RPC listener, host:port.
+	RPAddr string
+	// RPDomain is the RP server's LinkKeys domain. Assertions are
+	// addressed to it, and it is the only signer of a human decision the
+	// proxy accepts.
+	RPDomain string
+	// RPFingerprints are the fingerprints of the RP domain's signing
+	// keys: the fp= values of its _linkkeys TXT record. The server must
+	// prove one of them on every connection.
+	RPFingerprints []string
+	// RPAPIKey is the token of the proxy's application account on the RP
+	// server.
+	RPAPIKey string
+	// AppAccountID and AppID name that application account: its permanent
+	// account id on the RP domain and its application id. Assertions and
+	// refresh tickets made for any other application are refused.
+	AppAccountID string
+	AppID        string
 }
 
 // Upstream is one entry in UpstreamMap: where to forward, and which roles
@@ -116,6 +147,11 @@ type Config struct {
 type Upstream struct {
 	Target        *url.URL
 	RequiredRoles []string
+
+	// RequireHuman is set by the "human" option: beyond the role check, the
+	// member must hold a current human decision from the LinkKeys RP
+	// domain for this session. Needs LINKKEYS_* to be configured.
+	RequireHuman bool
 }
 
 // Gated reports whether this upstream restricts access by role. An ungated
@@ -320,10 +356,110 @@ func Load() (*Config, error) {
 		}
 	}
 
+	if lk, lkErrs := loadLinkKeys(); len(lkErrs) > 0 {
+		errs = append(errs, lkErrs...)
+	} else {
+		cfg.LinkKeys = lk
+		// A "human" upstream with nothing to ask would either let
+		// everyone in or lock everyone out. Refuse to start instead.
+		for host, u := range cfg.UpstreamMap {
+			if u.RequireHuman && lk == nil {
+				errs = append(errs, fmt.Sprintf("UPSTREAMS: %s has the 'human' option, which needs LINKKEYS_RP_ADDR and the other LINKKEYS_* variables", host))
+			}
+		}
+	}
+
 	if len(errs) > 0 {
 		return nil, errors.New("invalid configuration: " + strings.Join(errs, "; "))
 	}
 	return cfg, nil
+}
+
+// linkKeysDefaultPort is the LinkKeys protocol's TCP port.
+const linkKeysDefaultPort = "4987"
+
+// fingerprintRe is a LinkKeys key fingerprint: a SHA-256 digest in hex.
+var fingerprintRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// domainRe is a DNS name of at least two labels, lowercase.
+var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// ValidDomain reports whether s is a lowercase DNS name a LinkKeys domain
+// could have. It is the gate on what a member may type into the sign-in
+// form, so it admits nothing that could reshape a URL: no port, path,
+// userinfo or IP literal.
+func ValidDomain(s string) bool {
+	return len(s) <= 253 && domainRe.MatchString(s)
+}
+
+// uuidRe is a LinkKeys permanent account id.
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// loadLinkKeys reads the LINKKEYS_* variables. LINKKEYS_RP_ADDR switches the
+// feature on; with it unset the rest are ignored and the result is nil.
+// Error messages never include the API key.
+func loadLinkKeys() (*LinkKeys, []string) {
+	addr := strings.TrimSpace(os.Getenv("LINKKEYS_RP_ADDR"))
+	if addr == "" {
+		return nil, nil
+	}
+	var errs []string
+	lk := &LinkKeys{}
+
+	if !strings.Contains(addr, ":") {
+		addr += ":" + linkKeysDefaultPort
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if n, convErr := strconv.Atoi(port); err != nil || host == "" || convErr != nil || n < 1 || n > 65535 {
+		errs = append(errs, fmt.Sprintf("LINKKEYS_RP_ADDR %q must be host or host:port", addr))
+	}
+	lk.RPAddr = addr
+
+	for fp := range strings.SplitSeq(os.Getenv("LINKKEYS_RP_FINGERPRINTS"), ",") {
+		fp = strings.ToLower(strings.TrimSpace(fp))
+		if fp == "" {
+			continue
+		}
+		if !fingerprintRe.MatchString(fp) {
+			errs = append(errs, fmt.Sprintf("LINKKEYS_RP_FINGERPRINTS: %q is not a fingerprint (64 hex characters)", fp))
+			continue
+		}
+		lk.RPFingerprints = append(lk.RPFingerprints, fp)
+	}
+	if len(lk.RPFingerprints) == 0 {
+		errs = append(errs, "LINKKEYS_RP_FINGERPRINTS is required when LINKKEYS_RP_ADDR is set (the fp= values of the RP domain's _linkkeys TXT record)")
+	}
+
+	lk.RPAPIKey = strings.TrimSpace(os.Getenv("LINKKEYS_RP_API_KEY"))
+	if lk.RPAPIKey == "" {
+		errs = append(errs, "LINKKEYS_RP_API_KEY is required when LINKKEYS_RP_ADDR is set")
+	}
+
+	lk.RPDomain = strings.ToLower(strings.TrimSpace(os.Getenv("LINKKEYS_RP_DOMAIN")))
+	switch {
+	case lk.RPDomain == "":
+		errs = append(errs, "LINKKEYS_RP_DOMAIN is required when LINKKEYS_RP_ADDR is set")
+	case !ValidDomain(lk.RPDomain):
+		errs = append(errs, fmt.Sprintf("LINKKEYS_RP_DOMAIN %q is not a domain name", lk.RPDomain))
+	}
+
+	lk.AppAccountID = strings.ToLower(strings.TrimSpace(os.Getenv("LINKKEYS_APP_ACCOUNT_ID")))
+	switch {
+	case lk.AppAccountID == "":
+		errs = append(errs, "LINKKEYS_APP_ACCOUNT_ID is required when LINKKEYS_RP_ADDR is set (the permanent id of the proxy's application account)")
+	case !uuidRe.MatchString(lk.AppAccountID):
+		errs = append(errs, fmt.Sprintf("LINKKEYS_APP_ACCOUNT_ID %q is not a UUID", lk.AppAccountID))
+	}
+
+	lk.AppID = strings.TrimSpace(os.Getenv("LINKKEYS_APP_ID"))
+	if lk.AppID == "" {
+		errs = append(errs, "LINKKEYS_APP_ID is required when LINKKEYS_RP_ADDR is set (the application id of the proxy's application account)")
+	}
+
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	return lk, nil
 }
 
 // appNameRe keeps an app's name to what is safe in a log line, an env file
@@ -442,6 +578,10 @@ func parseSSHServiceTokens(raw string) (map[string]string, error) {
 // ungated and reachable by any authenticated member, which is what every
 // pre-gating entry means.
 //
+// A third segment carries options: "host=url|role1,role2|human" adds the
+// LinkKeys human check to the role check. With options and no role
+// restriction, the role list is "*": "host=url|*|human".
+//
 // The separator choice matches parseSSHUpstreams, which applies the same
 // grammar to its own per-upstream role lists. Both share roleNameRe, so a
 // role name valid for one listener is valid for the other.
@@ -473,8 +613,10 @@ func parseUpstreams(raw string) (map[string]Upstream, error) {
 			return nil, fmt.Errorf("entry %q has empty host or url", entry)
 		}
 
-		// The role list is optional; its absence means ungated.
+		// The role list is optional; its absence means ungated. An
+		// optional third segment carries options, as in SSH_UPSTREAMS.
 		rawURL, rolesRaw, gated := strings.Cut(rest, "|")
+		rolesRaw, optsRaw, hasOpts := strings.Cut(rolesRaw, "|")
 		rawURL = strings.TrimSpace(rawURL)
 		rolesRaw = strings.TrimSpace(rolesRaw)
 		if rawURL == "" {
@@ -482,6 +624,17 @@ func parseUpstreams(raw string) (map[string]Upstream, error) {
 		}
 		if err := legacyEntryErr(entry, rawURL); err != nil {
 			return nil, err
+		}
+		requireHuman := false
+		if hasOpts {
+			for o := range strings.SplitSeq(optsRaw, ",") {
+				switch strings.TrimSpace(o) {
+				case "human":
+					requireHuman = true
+				default:
+					return nil, fmt.Errorf("entry %q: unknown option %q (the only option is 'human')", entry, strings.TrimSpace(o))
+				}
+			}
 		}
 
 		u, err := url.Parse(rawURL)
@@ -499,14 +652,19 @@ func parseUpstreams(raw string) (map[string]Upstream, error) {
 		}
 
 		var roles []string
-		if gated {
+		// "*" on its own is every signed-in member, written out so that an
+		// entry can carry options without a role list: host=url|*|human.
+		if gated && rolesRaw != "*" {
 			if rolesRaw == "" {
-				return nil, fmt.Errorf("entry %q: empty role list (omit the '|' entirely to leave the app ungated)", entry)
+				return nil, fmt.Errorf("entry %q: empty role list (omit the '|' entirely to leave the app ungated, or write '*' before an option)", entry)
 			}
 			for r := range strings.SplitSeq(rolesRaw, ",") {
 				r = strings.TrimSpace(r)
 				if r == "" {
 					return nil, fmt.Errorf("entry %q: empty role name", entry)
+				}
+				if r == "*" {
+					return nil, fmt.Errorf("entry %q: '*' must be the whole role list, not one entry in it", entry)
 				}
 				if !roleNameRe.MatchString(r) {
 					return nil, fmt.Errorf("entry %q: invalid role name %q (must match %s)", entry, r, roleNameRe.String())
@@ -515,7 +673,7 @@ func parseUpstreams(raw string) (map[string]Upstream, error) {
 			}
 		}
 
-		m[host] = Upstream{Target: u, RequiredRoles: roles}
+		m[host] = Upstream{Target: u, RequiredRoles: roles, RequireHuman: requireHuman}
 	}
 	if len(m) == 0 {
 		return nil, errors.New("no valid entries")
