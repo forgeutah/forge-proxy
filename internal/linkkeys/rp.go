@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	regularrp "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go"
@@ -26,9 +27,19 @@ type RP interface {
 var _ RP = (*api.RpClient)(nil)
 
 // NewRP builds the client for the configured RP server. Each call opens its
-// own connection, on which the server must prove one of the pinned domain
+// own connection, on which the server must prove one of the domain's signing
 // keys before the request, API key included, is sent.
-func NewRP(lk *config.LinkKeys) (RP, error) {
+//
+// Which keys are the domain's comes from LINKKEYS_RP_FINGERPRINTS when it is
+// set, and otherwise from the domain's _linkkeys TXT record, read through
+// dns (nil for the system resolver) and re-read as it ages.
+func NewRP(lk *config.LinkKeys, dns TXTResolver) (RP, error) {
+	if len(lk.RPFingerprints) == 0 {
+		if dns == nil {
+			dns = net.DefaultResolver
+		}
+		return api.NewRpClient(&dnsPinned{lk: lk, dns: dns, now: time.Now}), nil
+	}
 	transport, err := regularrp.NewPinnedRpcTransport(regularrp.PinnedRpcTransportOptions{
 		Domain:       lk.RPDomain,
 		TCPAddress:   lk.RPAddr,
