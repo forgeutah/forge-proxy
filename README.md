@@ -124,10 +124,13 @@ The proxy owns sessions. To sign a user out from your app's perspective, link or
 
 ## First-time deploy
 
-These steps put the proxy on an exe.dev VM. To run it on Fly.io instead,
-which can also carry the [SSH proxy](#ssh-proxy)'s ports, follow
-[`deploy/FLY.md`](deploy/FLY.md); it covers moving an existing VM deployment
-across.
+Forge runs the proxy on Fly.io: see [`deploy/FLY.md`](deploy/FLY.md).
+Merging to `main` deploys it there; nothing is deployed by hand.
+
+The steps below put the proxy on an exe.dev VM instead and are kept for
+reference. They install from GitHub releases and a ghcr.io image, and
+neither is published any more: the existing ones stay where they are, and
+a newer build means building from source.
 
 ### 1. Slack app
 

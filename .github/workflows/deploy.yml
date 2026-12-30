@@ -1,0 +1,71 @@
+# Deploys forge-proxy to Fly.io on every push to main, so that what runs is
+# always what was merged. Deploying by hand from a checkout is how a stale
+# build went out once.
+#
+# The tests run first; a failure stops the deploy. Deploys run one at a
+# time and in order: a second merge waits for the first to finish.
+#
+# Needs one repository secret, FLY_API_TOKEN: a deploy token for the app
+# (`fly tokens create deploy -a forgeutah-proxy`). See deploy/FLY.md.
+#
+# Secrets staged with `fly secrets set --stage` go live with the next
+# deploy, whoever starts it.
+
+name: deploy
+
+on:
+  push:
+    branches:
+      - main
+  # A button in the Actions tab, for redeploying main without a merge.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fly-deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+  deploy:
+    name: deploy to Fly.io
+    needs: test
+    # Only main is ever deployed, also when the run is started by hand.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Full history and tags, for the version stamped into the binary.
+          fetch-depth: 0
+
+      - name: Set up flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      # The image is built on Fly's builders from Dockerfile.fly, as
+      # fly.toml says. --ha=false keeps the app to its one machine: the
+      # database is a SQLite file on that machine's volume.
+      - name: Deploy
+        run: flyctl deploy --remote-only --ha=false --build-arg VERSION="$(git describe --tags --always)"
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

@@ -234,15 +234,40 @@ warning once: the key they now see is forge-proxy's.
 
 ## Upgrades
 
-From a checkout of the version you want:
-
-```sh
-fly deploy --build-arg VERSION=$(git describe --tags --always --dirty)
-```
+Merging to `main` deploys it. The `deploy` workflow
+(`.github/workflows/deploy.yml`) runs `go vet` and the tests, then
+`fly deploy` from that commit. A failing test stops the deploy. Watch it in
+the repository's Actions tab; the same page has a **Run workflow** button
+that redeploys `main` without a merge.
 
 The machine is replaced in place: the web side is down for a few seconds
 and open SSH sessions are closed. The volume stays, and with it the
 database, the keys and the tailnet identity.
+
+Two things follow from every merge being a deploy:
+
+- **Staged secrets go live with the next merge**, whoever merges it. Stage
+  a secret (`fly secrets set --stage`) only when it is ready to go out, and
+  a setting the new code needs before the code that needs it is merged.
+- **Do not remove a secret the running build still needs.** `fly secrets
+  unset` without `--stage` restarts the machine at once on the build that
+  is running, not on the one about to be merged.
+
+The workflow signs in to Fly with the repository secret `FLY_API_TOKEN`, a
+deploy token that can deploy this app and nothing else. To replace it:
+
+```sh
+fly tokens create deploy -a forgeutah-proxy --name github-actions \
+  | gh secret set FLY_API_TOKEN --repo forgeutah/forge-proxy
+fly tokens list -a forgeutah-proxy      # then revoke the old one
+```
+
+To deploy by hand all the same, from an up-to-date checkout of `main`
+(`git pull` first: a stale checkout deploys a stale build):
+
+```sh
+fly deploy --ha=false --build-arg VERSION=$(git describe --tags --always --dirty)
+```
 
 ## Everyday operations
 
