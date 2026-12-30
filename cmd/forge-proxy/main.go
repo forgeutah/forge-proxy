@@ -391,6 +391,7 @@ func run() error {
 		}).Mount(authMux, loginLimiter, callbackLimiter)
 		humanGate = linkkeys.NewGate(lk, rp, lkStore, nil)
 		authH.LinkKeysSignIn = lk.SignIn
+		authH.LinkKeysDomain = lk.RPDomain
 		slog.Info("linkkeys human check enabled", "rp", lk.RPAddr, "rp_domain", lk.RPDomain, "app", lk.AppID, "sign_in", lk.SignIn,
 			"pins_from_dns", len(lk.RPFingerprints) == 0)
 	}

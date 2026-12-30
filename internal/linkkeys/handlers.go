@@ -17,6 +17,7 @@ import (
 
 	regularrp "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go"
 	api "github.com/catalystcommunity/linkkeys/sdks/regular-rp/go/generated"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/forgeutah/forge-proxy/internal/auth"
 	"github.com/forgeutah/forge-proxy/internal/config"
@@ -61,6 +62,9 @@ type Handlers struct {
 	sessions *session.Store
 	dns      TXTResolver
 	now      func() time.Time
+
+	// checks makes the verification of one round-trip happen once.
+	checks singleflight.Group
 }
 
 // Options are what Handlers needs. Cfg.LinkKeys must be set. DNS and Now
@@ -158,7 +162,7 @@ func (h *Handlers) HandleStart(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, ErrNotLinked):
 		username, home = parseAccount(q.Get("account"))
 		if home == "" {
-			writePage(w, http.StatusOK, page{Title: "One more step", Ask: true, ReturnTo: returnTo})
+			writePage(w, http.StatusOK, page{Title: "One more step", Ask: true, ReturnTo: returnTo, Domain: h.lk.RPDomain})
 			return
 		}
 	default:
@@ -252,32 +256,19 @@ func (h *Handlers) begin(w http.ResponseWriter, r *http.Request, p pending, user
 	logger.Info("linkkeys/start: round-trip started", "home", home, "sign_in", p.Login)
 
 	http.SetCookie(w, regularrp.PendingLoginCookie(pendingCookieName, handle, pendingLifetime))
-	hd := w.Header()
-	hd.Set("Content-Type", "text/html; charset=utf-8")
-	hd.Set("Cache-Control", "no-store")
-	hd.Set("X-Content-Type-Options", "nosniff")
-	hd.Set("X-Frame-Options", "DENY")
-	hd.Set("Referrer-Policy", "no-referrer")
-	_, _ = w.Write([]byte(form.HTML()))
+	writeOutbound(w, form.Action, form.Fields)
 }
 
 // HandleCallback (POST /auth/linkkeys/callback, form field encrypted_token)
-// is where the home domain returns the browser. It verifies what came back
-// and holds the result for the session that started the check.
+// is where the home domain returns the browser. It only receives: the token
+// is recorded against the pending round-trip named by the cookie, once, and
+// the browser is answered at once with a page that moves on to HandleFinish.
 //
-// That session's cookie is not on this request (it is a cross-site POST), so
-// nothing is granted here. In order:
-//
-//  1. Take the pending check named by the cookie. A handle is taken once.
-//  2. Have the RP server decrypt the token and verify the assertion against
-//     the keys of the home domain the member was sent to.
-//  3. Check the assertion: from that domain, addressed to our RP domain and
-//     our application, carrying our nonce, not expired.
-//  4. Fetch the claims. Require exactly one is_human claim and a refresh
-//     ticket granted to this application, account and login.
-//  5. Check the claim: true, unexpired, and signed by the RP domain.
-//
-// Then the browser is sent, same-site, to HandleFinish.
+// Nothing is checked or granted here, for two reasons. The session cookie is
+// not on this request (it is a cross-site POST), so there is nobody to grant
+// anything to. And the checking takes a second or two of calls to the RP
+// server, which the member would spend looking at the home domain's blank
+// hand-off page; this way they spend it on ours.
 func (h *Handlers) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	logger := httplog.FromContext(r.Context())
 
@@ -293,43 +284,100 @@ func (h *Handlers) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		h.failed(w, http.StatusBadRequest, "")
 		return
 	}
-	p, err := h.store.take(r.Context(), c.Value)
-	if err != nil {
-		logger.Warn("linkkeys/callback: pending check", "error", err.Error())
+	if err := h.store.receive(r.Context(), c.Value, token); err != nil {
+		logger.Warn("linkkeys/callback: pending round-trip", "error", err.Error())
 		h.failed(w, http.StatusBadRequest, "")
 		return
 	}
+	writeInbound(w, finishPath)
+}
 
-	res, err := h.verify(r.Context(), p, token)
+const finishPath = "/auth/linkkeys/finish"
+
+// check verifies the token a round-trip received, if it has not been
+// verified yet, and reports whether the request may go on. When it may not,
+// the response has been written.
+//
+// The caller's right to the round-trip is settled first, before any call to
+// the RP server is spent on it: a human check belongs to the session that
+// started it, and a sign-in is honoured only while sign-in is on. Then, in
+// order:
+//
+//  1. Have the RP server decrypt the token and verify the assertion against
+//     the keys of the home domain the member was sent to.
+//  2. Check the assertion: from that domain, addressed to our RP domain and
+//     our application, carrying our nonce, not expired.
+//  3. Fetch the claims. Require exactly one is_human claim and a refresh
+//     ticket granted to this application, account and login.
+//  4. Check the claim: true, unexpired, and signed by the RP domain.
+//
+// A round-trip that fails any of it is over; the member can start another.
+func (h *Handlers) check(w http.ResponseWriter, r *http.Request, handle string) bool {
+	logger := httplog.FromContext(r.Context())
+	p, _, err := h.store.received(r.Context(), handle)
+	if errors.Is(err, errNoPending) {
+		return true // nothing waiting: already verified, or nothing at all
+	}
 	if err != nil {
-		// A check that failed is over. The member can start another.
-		if dropErr := h.store.dropPending(r.Context(), p.Handle); dropErr != nil {
-			logger.Error("linkkeys/callback: dropping the pending check", "error", dropErr.Error())
-		}
-		clearPending(w)
-		switch {
-		case errors.Is(err, errDenied):
-			logger.Info("linkkeys/callback: not vouched for", "home", p.HomeDomain)
-			writePage(w, http.StatusForbidden, page{
-				Title:    "Not vouched for yet",
-				Message:  "Your LinkKeys sign-in worked, but nobody Forge trusts has vouched for that account yet. Ask a Forge member who knows you to vouch for you in LinkKeys, then try again.",
-				RetryURL: h.retryURL(p),
-			})
-		case errors.Is(err, errRefused):
-			logger.Warn("linkkeys/callback: refused", "error", err.Error(), "home", p.HomeDomain)
-			h.failedRetry(w, http.StatusForbidden, h.retryURL(p))
-		default:
-			logger.Error("linkkeys/callback: could not verify", "error", err.Error(), "home", p.HomeDomain)
-			h.failedRetry(w, http.StatusBadGateway, h.retryURL(p))
-		}
-		return
+		logger.Error("linkkeys/finish: pending lookup", "error", err.Error())
+		h.failed(w, http.StatusInternalServerError, "")
+		return false
 	}
-	if err := h.store.verified(r.Context(), p.Handle, *res); err != nil {
-		logger.Error("linkkeys/callback: storing the result", "error", err.Error())
-		h.failedRetry(w, http.StatusInternalServerError, h.retryURL(p))
-		return
+	if p.Login {
+		if !h.lk.SignIn {
+			h.failed(w, http.StatusBadRequest, "")
+			return false
+		}
+	} else if _, sessionID, ok := h.member(r); !ok {
+		logger.Warn("linkkeys/finish: no session")
+		h.failed(w, http.StatusUnauthorized, "")
+		return false
+	} else if sessionID != p.SessionID {
+		logger.Warn("linkkeys/finish: not the session that started the check")
+		h.failed(w, http.StatusBadRequest, "")
+		return false
 	}
-	http.Redirect(w, r, "/auth/linkkeys/finish", http.StatusSeeOther)
+
+	// One verification per round-trip, however many requests ask: a
+	// reload while the first is still at it waits for the same answer.
+	_, err, _ = h.checks.Do(handle, func() (any, error) {
+		ctx := context.WithoutCancel(r.Context())
+		p, token, err := h.store.received(ctx, handle)
+		if errors.Is(err, errNoPending) {
+			return nil, nil // another request got there first
+		}
+		if err != nil {
+			return nil, err
+		}
+		res, err := h.verify(ctx, p, token)
+		if err != nil {
+			if dropErr := h.store.dropPending(ctx, handle); dropErr != nil {
+				logger.Error("linkkeys/finish: dropping the pending round-trip", "error", dropErr.Error())
+			}
+			return nil, err
+		}
+		return nil, h.store.verified(ctx, handle, *res)
+	})
+	if err == nil {
+		return true
+	}
+	clearPending(w)
+	switch {
+	case errors.Is(err, errDenied):
+		logger.Info("linkkeys/finish: not vouched for", "home", p.HomeDomain)
+		writePage(w, http.StatusForbidden, page{
+			Title:    "Not vouched for yet",
+			Message:  "Your LinkKeys sign-in worked, but nobody Forge trusts has vouched for that account yet. Ask a Forge member who knows you to vouch for you in LinkKeys, then try again.",
+			RetryURL: h.retryURL(p),
+		})
+	case errors.Is(err, errRefused):
+		logger.Warn("linkkeys/finish: refused", "error", err.Error(), "home", p.HomeDomain)
+		h.failedRetry(w, http.StatusForbidden, h.retryURL(p))
+	default:
+		logger.Error("linkkeys/finish: could not verify", "error", err.Error(), "home", p.HomeDomain)
+		h.failedRetry(w, http.StatusBadGateway, h.retryURL(p))
+	}
+	return false
 }
 
 // errRefused marks a callback that does not hold together: the wrong
@@ -488,15 +536,20 @@ func (h *Handlers) verifiedEmail(ctx context.Context, home, id string, claims []
 var emailRe = regexp.MustCompile(`^[^\s@<>,;"\x00-\x1f\x7f]+@[^\s@<>,;"\x00-\x1f\x7f]+\.[^\s@<>,;"\x00-\x1f\x7f]+$`)
 
 // HandleFinish (GET /auth/linkkeys/finish) is the same-site end of the trip:
-// the session cookie is on this request, and the verified check is released
-// only to the session that started it.
+// the session cookie is on this request. It checks what the home domain
+// sent back (see check) and settles the result.
 //
-// When the account is the one the member has linked, the session gets its
-// decision and the member goes on to where they were headed. When the member
-// has linked none yet, they are asked to confirm the link first.
+// A sign-in ends in a session. A human check is released only to the session
+// that started it: when the account is the one the member has linked, the
+// session gets its decision and the member goes on to where they were
+// headed; when the member has linked none yet, they are asked to confirm
+// the link first.
 func (h *Handlers) HandleFinish(w http.ResponseWriter, r *http.Request) {
-	if h.lk.SignIn {
-		if c, err := r.Cookie(pendingCookieName); err == nil && c.Value != "" {
+	if c, err := r.Cookie(pendingCookieName); err == nil && c.Value != "" {
+		if !h.check(w, r, c.Value) {
+			return
+		}
+		if h.lk.SignIn {
 			if p, err := h.store.verifiedLogin(r.Context(), c.Value); err == nil {
 				h.finishLogin(w, r, p)
 				return
